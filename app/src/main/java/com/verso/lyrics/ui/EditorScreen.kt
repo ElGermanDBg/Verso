@@ -132,6 +132,7 @@ import com.verso.lyrics.model.LyricsState
 import com.verso.lyrics.model.PhotoFilter
 import com.verso.lyrics.model.StoryConfig
 import com.verso.lyrics.model.activeLyricIndex
+import com.verso.lyrics.model.resolveClipLyricBounds
 import com.verso.lyrics.render.LyricFrameRenderer
 import com.verso.lyrics.ui.theme.VersoAccent
 import com.verso.lyrics.ui.theme.VersoAccentSecondary
@@ -1110,8 +1111,9 @@ fun EditorScreen(viewModel: EditorViewModel) {
             isSynced = synced,
             clipStartMs = config.clipStartMs,
             clipDurationMs = config.clipDurationMs,
+            totalDurationMs = config.track?.durationMs ?: 0L,
             lyricsOffsetMs = config.lyricsOffsetMs,
-            onSelectStartMs = viewModel::setClipStart,
+            onSelectRange = viewModel::setClipRange,
             onOpenSearchLyrics = viewModel::openCandidatesPicker,
             onDismiss = { showLinePicker = false }
         )
@@ -1246,36 +1248,79 @@ private fun TramoControls(
         }
 
         val lines = (lyricsState as? LyricsState.Available)?.lines.orEmpty()
-        val startLyricText = remember(lines, config.clipStartMs, config.lyricsOffsetMs) {
-            val idx = activeLyricIndex(lines, (config.clipStartMs + config.lyricsOffsetMs).coerceAtLeast(0L))
-            if (idx >= 0) lines[idx].text else lines.firstOrNull()?.text
+        val lyricBounds = remember(lines, config.clipStartMs, config.clipDurationMs, config.lyricsOffsetMs) {
+            resolveClipLyricBounds(lines, config.clipStartMs, config.clipDurationMs, config.lyricsOffsetMs)
         }
 
-        // Vista previa del verso inicial + botón para elegir por verso
+        // Vista previa de primera y última letra del tramo + botón para elegir con la letra
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(VersoSurfaceElevated.copy(alpha = 0.7f))
+                .border(1.dp, VersoBorder, RoundedCornerShape(12.dp))
+                .clickable(onClick = onOpenLinePicker)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = if (!startLyricText.isNullOrBlank()) {
-                    "♫ $startLyricText"
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                if (lyricBounds != null) {
+                    val startText = lines[lyricBounds.startIndex].text
+                    val endText = lines[lyricBounds.endIndex].text
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "INICIO",
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = VersoAccent,
+                            modifier = Modifier.width(42.dp)
+                        )
+                        Text(
+                            text = startText,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "ÚLTIMA",
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = VersoGold,
+                            modifier = Modifier.width(42.dp)
+                        )
+                        Text(
+                            text = endText,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = VersoGold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 } else {
-                    "Tramo: ${formatMs(config.clipStartMs)} — ${formatMs(config.clipStartMs + config.clipDurationMs)}"
-                },
-                style = MaterialTheme.typography.bodySmall,
-                fontWeight = FontWeight.SemiBold,
-                color = Color.White,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
+                    Text(
+                        text = "Tramo: ${formatMs(config.clipStartMs)} — ${formatMs(config.clipStartMs + config.clipDurationMs)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
             Spacer(modifier = Modifier.width(8.dp))
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(14.dp))
                     .background(VersoAccent.copy(alpha = 0.2f))
-                    .clickable(onClick = onOpenLinePicker)
                     .padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -1287,7 +1332,7 @@ private fun TramoControls(
                 )
                 Spacer(modifier = Modifier.width(4.dp))
                 Text(
-                    text = "Elegir verso",
+                    text = "Elegir letra",
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     color = VersoAccent
@@ -1313,8 +1358,10 @@ private fun TramoControls(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
+            val clipEndMs = (config.clipStartMs + config.clipDurationMs).coerceAtMost(track.durationMs)
+            val clipSec = ((clipEndMs - config.clipStartMs + 500L) / 1000L).coerceAtLeast(1L)
             Text(
-                text = "${formatMs(config.clipStartMs)} — ${formatMs((config.clipStartMs + config.clipDurationMs).coerceAtMost(track.durationMs))}",
+                text = "${formatMs(config.clipStartMs)} — ${formatMs(clipEndMs)} (${clipSec}s)",
                 fontSize = 11.sp,
                 color = VersoTextSecondary,
                 fontWeight = FontWeight.Medium

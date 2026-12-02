@@ -13,6 +13,8 @@ import com.verso.lyrics.model.LyricStyle
 import com.verso.lyrics.model.LyricsNormalizer
 import com.verso.lyrics.model.PhotoFilter
 import com.verso.lyrics.model.activeLyricIndex
+import com.verso.lyrics.model.computeLyricClipRange
+import com.verso.lyrics.model.resolveClipLyricBounds
 import com.verso.lyrics.render.SubjectSegmenter
 import com.verso.lyrics.ui.VERSO_PRESETS
 import org.junit.Assert.assertEquals
@@ -159,5 +161,63 @@ class LrcParserAndNormalizerTest {
             assert(preset.tagline.isNotBlank())
             assert(preset.previewColors.size >= 2)
         }
+    }
+
+    @Test
+    fun computeLyricClipRangeSelectsExactStartAndEndWithoutNextLineLeak() {
+        val lines = listOf(
+            LyricLine(10_000L, "Primera línea"),
+            LyricLine(14_000L, "Segunda línea"),
+            LyricLine(18_000L, "Tercera línea"),
+            LyricLine(22_000L, "Cuarta línea")
+        )
+
+        val range = computeLyricClipRange(
+            lines = lines,
+            startIndex = 1,
+            endIndex = 2,
+            lyricsOffsetMs = 0,
+            totalDurationMs = 60_000L
+        )!!
+
+        assertEquals(14_000L, range.startMs)
+        assertEquals(21_880L, range.endMs)
+        assertEquals(7_880L, range.durationMs)
+        assertEquals(1, range.startIndex)
+        assertEquals(2, range.endIndex)
+        // Al final exacto del video, la línea activa sigue siendo la 2 y no salta a la 3
+        assertEquals(2, activeLyricIndex(lines, range.endMs - 1L))
+
+        val resolved = resolveClipLyricBounds(lines, range.startMs, range.durationMs, 0)!!
+        assertEquals(1, resolved.startIndex)
+        assertEquals(2, resolved.endIndex)
+    }
+
+    @Test
+    fun computeLyricClipRangeHandlesSingleLineLastLineLargeGapAndOffset() {
+        val lines = listOf(
+            LyricLine(10_000L, "Verso A"),
+            LyricLine(15_000L, "Verso B"),
+            LyricLine(40_000L, "Verso C")
+        )
+
+        // Una sola línea (inicio == fin) con offset positivo (+500 ms adelanta la letra)
+        val single = computeLyricClipRange(lines, startIndex = 0, endIndex = 0, lyricsOffsetMs = 500, totalDurationMs = 60_000L)!!
+        assertEquals(9_500L, single.startMs)
+        assertEquals(14_380L, single.endMs)
+        val resolvedSingle = resolveClipLyricBounds(lines, single.startMs, single.durationMs, 500)!!
+        assertEquals(0, resolvedSingle.startIndex)
+        assertEquals(0, resolvedSingle.endIndex)
+
+        // Salto instrumental grande (> 12s): limita la cola a +6s
+        val bigGap = computeLyricClipRange(lines, startIndex = 0, endIndex = 1, lyricsOffsetMs = 0, totalDurationMs = 60_000L)!!
+        assertEquals(10_000L, bigGap.startMs)
+        assertEquals(21_000L, bigGap.endMs)
+
+        // Última línea de la canción: añade 4.5s acotado a la duración total
+        val lastLine = computeLyricClipRange(lines, startIndex = 2, endIndex = 2, lyricsOffsetMs = 0, totalDurationMs = 43_000L)!!
+        assertEquals(40_000L, lastLine.startMs)
+        assertEquals(43_000L, lastLine.endMs)
+        assertEquals(3_000L, lastLine.durationMs)
     }
 }

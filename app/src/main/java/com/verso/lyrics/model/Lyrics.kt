@@ -57,6 +57,25 @@ data class LyricsCandidate(
     val score: Float
 )
 
+/** Duración mínima y máxima permitida para el tramo del video. */
+const val MIN_CLIP_DURATION_MS = 2_000L
+const val MAX_CLIP_DURATION_MS = 120_000L
+
+/** Rango calculado a partir de una línea inicial y una línea final. */
+data class LyricClipRange(
+    val startMs: Long,
+    val durationMs: Long,
+    val endMs: Long,
+    val startIndex: Int,
+    val endIndex: Int
+)
+
+/** Índices de la primera y última línea visibles dentro de un tramo de video. */
+data class ClipLyricBounds(
+    val startIndex: Int,
+    val endIndex: Int
+)
+
 /** Búsqueda binaria del índice de la línea activa para [positionMs]. */
 fun activeLyricIndex(lines: List<LyricLine>, positionMs: Long): Int {
     if (lines.isEmpty()) return -1
@@ -73,6 +92,84 @@ fun activeLyricIndex(lines: List<LyricLine>, positionMs: Long): Int {
         }
     }
     return result
+}
+
+/**
+ * Calcula el rango exacto `[startMs, endMs]` para que el video empiece en [startIndex]
+ * y termine justo al concluir la línea [endIndex] sin saltar a la siguiente.
+ */
+fun computeLyricClipRange(
+    lines: List<LyricLine>,
+    startIndex: Int,
+    endIndex: Int,
+    lyricsOffsetMs: Int,
+    totalDurationMs: Long
+): LyricClipRange? {
+    if (lines.isEmpty() || totalDurationMs <= 0L) return null
+    val safeStartIdx = startIndex.coerceIn(0, lines.lastIndex)
+    val safeEndIdx = endIndex.coerceIn(safeStartIdx, lines.lastIndex)
+
+    val startMs = (lines[safeStartIdx].timeMs - lyricsOffsetMs).coerceIn(0L, totalDurationMs)
+    val endLineStartMs = (lines[safeEndIdx].timeMs - lyricsOffsetMs).coerceIn(startMs, totalDurationMs)
+
+    val rawEndMs = if (safeEndIdx + 1 < lines.size) {
+        val nextLineStartMs = (lines[safeEndIdx + 1].timeMs - lyricsOffsetMs)
+            .coerceIn(endLineStartMs, totalDurationMs)
+        val lineSpan = nextLineStartMs - endLineStartMs
+        when {
+            lineSpan > 12_000L -> (endLineStartMs + 6_000L).coerceAtMost(totalDurationMs)
+            lineSpan > 200L -> nextLineStartMs - 120L
+            else -> nextLineStartMs
+        }
+    } else {
+        (endLineStartMs + 4_500L).coerceAtMost(totalDurationMs)
+    }
+
+    val maxAllowedEndMs = (startMs + MAX_CLIP_DURATION_MS).coerceAtMost(totalDurationMs)
+    val minAllowedEndMs = (startMs + MIN_CLIP_DURATION_MS).coerceAtMost(totalDurationMs)
+    val finalEndMs = rawEndMs.coerceIn(minAllowedEndMs, maxAllowedEndMs.coerceAtLeast(minAllowedEndMs))
+    val durationMs = (finalEndMs - startMs).coerceAtLeast(1L)
+
+    return LyricClipRange(
+        startMs = startMs,
+        durationMs = durationMs,
+        endMs = finalEndMs,
+        startIndex = safeStartIdx,
+        endIndex = safeEndIdx
+    )
+}
+
+/**
+ * Resuelve los índices de la primera y última línea de letra que aparecen en el tramo
+ * `[clipStartMs, clipStartMs + clipDurationMs)`.
+ */
+fun resolveClipLyricBounds(
+    lines: List<LyricLine>,
+    clipStartMs: Long,
+    clipDurationMs: Long,
+    lyricsOffsetMs: Int
+): ClipLyricBounds? {
+    if (lines.isEmpty()) return null
+    val clipEndMs = clipStartMs + clipDurationMs.coerceAtLeast(1L)
+
+    var startIdx = activeLyricIndex(lines, (clipStartMs + lyricsOffsetMs).coerceAtLeast(0L))
+    if (startIdx < 0) {
+        val firstInWindow = lines.indexOfFirst { line ->
+            val effectiveStart = (line.timeMs - lyricsOffsetMs).coerceAtLeast(0L)
+            effectiveStart in clipStartMs until clipEndMs
+        }
+        startIdx = if (firstInWindow >= 0) firstInWindow else 0
+    }
+
+    var endIdx = activeLyricIndex(lines, ((clipEndMs - 1L) + lyricsOffsetMs).coerceAtLeast(0L))
+    if (endIdx < startIdx) {
+        endIdx = startIdx
+    }
+
+    return ClipLyricBounds(
+        startIndex = startIdx.coerceIn(0, lines.lastIndex),
+        endIndex = endIdx.coerceIn(0, lines.lastIndex)
+    )
 }
 
 /** Parser para formato LRC: `[mm:ss.xx] línea` (múltiples tags, offset y marcas de pausa). */

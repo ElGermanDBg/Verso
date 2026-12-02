@@ -2,17 +2,20 @@ package com.verso.lyrics.ui
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -20,6 +23,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -28,7 +32,9 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -46,8 +52,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.verso.lyrics.model.LyricLine
-import com.verso.lyrics.model.activeLyricIndex
+import com.verso.lyrics.model.computeLyricClipRange
+import com.verso.lyrics.model.resolveClipLyricBounds
 import com.verso.lyrics.ui.theme.VersoAccent
+import com.verso.lyrics.ui.theme.VersoBorder
 import com.verso.lyrics.ui.theme.VersoGold
 import com.verso.lyrics.ui.theme.VersoSurface
 import com.verso.lyrics.ui.theme.VersoSurfaceElevated
@@ -179,6 +187,8 @@ private fun Modifier.fillMaxSizeCompat(): Modifier = this
     .fillMaxWidth()
     .fillMaxHeight()
 
+private enum class LyricPickTarget { START, END }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LyricLinePickerSheet(
@@ -186,22 +196,39 @@ fun LyricLinePickerSheet(
     isSynced: Boolean,
     clipStartMs: Long,
     clipDurationMs: Long,
+    totalDurationMs: Long,
     lyricsOffsetMs: Int,
-    onSelectStartMs: (Long) -> Unit,
+    onSelectRange: (startMs: Long, durationMs: Long) -> Unit,
     onOpenSearchLyrics: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val listState = rememberLazyListState()
-    val clipEndMs = clipStartMs + clipDurationMs
 
-    val firstSelectedIdx = remember(lines, clipStartMs, lyricsOffsetMs) {
-        activeLyricIndex(lines, (clipStartMs + lyricsOffsetMs).coerceAtLeast(0L)).coerceAtLeast(0)
+    val initialBounds = remember(lines, clipStartMs, clipDurationMs, lyricsOffsetMs) {
+        resolveClipLyricBounds(lines, clipStartMs, clipDurationMs, lyricsOffsetMs)
+    }
+    var selectedStartIdx by remember(lines.size) {
+        mutableIntStateOf(initialBounds?.startIndex ?: 0)
+    }
+    var selectedEndIdx by remember(lines.size) {
+        mutableIntStateOf(initialBounds?.endIndex ?: 0)
+    }
+    var pickTarget by remember { mutableStateOf(LyricPickTarget.START) }
+
+    val computedRange = remember(lines, selectedStartIdx, selectedEndIdx, lyricsOffsetMs, totalDurationMs) {
+        computeLyricClipRange(
+            lines = lines,
+            startIndex = selectedStartIdx,
+            endIndex = selectedEndIdx,
+            lyricsOffsetMs = lyricsOffsetMs,
+            totalDurationMs = totalDurationMs
+        )
     }
 
     LaunchedEffect(lines.size) {
-        if (lines.isNotEmpty() && firstSelectedIdx in lines.indices) {
-            listState.scrollToItem((firstSelectedIdx - 2).coerceAtLeast(0))
+        if (lines.isNotEmpty() && selectedStartIdx in lines.indices) {
+            listState.scrollToItem((selectedStartIdx - 2).coerceAtLeast(0))
         }
     }
 
@@ -213,21 +240,28 @@ fun LyricLinePickerSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.82f)
+                .fillMaxHeight(0.86f)
+                .navigationBarsPadding()
                 .padding(horizontal = 16.dp)
         ) {
             Text(
-                text = "Toca el verso donde quieres empezar",
+                text = "Elige el tramo con la letra",
                 style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold
+                fontWeight = FontWeight.Bold,
+                color = Color.White
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "El tramo de ${clipDurationMs / 1000L}s arrancará justo en esa línea.",
+                text = if (pickTarget == LyricPickTarget.START) {
+                    "1. Toca la primera letra donde empieza el video"
+                } else {
+                    "2. Toca la última letra donde termina el video"
+                },
                 style = MaterialTheme.typography.bodySmall,
-                color = VersoTextSecondary
+                color = if (pickTarget == LyricPickTarget.START) VersoAccent else VersoGold,
+                fontWeight = FontWeight.Medium
             )
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(10.dp))
 
             if (lines.isEmpty() || !isSynced) {
                 Box(
@@ -255,36 +289,89 @@ fun LyricLinePickerSheet(
                     }
                 }
             } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val startText = lines.getOrNull(selectedStartIdx)?.text.orEmpty()
+                    val endText = lines.getOrNull(selectedEndIdx)?.text.orEmpty()
+                    val startTimeLabel = computedRange?.let { formatMs(it.startMs) } ?: "--:--"
+                    val endTimeLabel = computedRange?.let { formatMs(it.endMs) } ?: "--:--"
+
+                    LyricBoundTargetCard(
+                        label = "INICIO",
+                        timeLabel = startTimeLabel,
+                        lyricText = startText,
+                        accentColor = VersoAccent,
+                        selected = pickTarget == LyricPickTarget.START,
+                        modifier = Modifier.weight(1f),
+                        onClick = { pickTarget = LyricPickTarget.START }
+                    )
+                    LyricBoundTargetCard(
+                        label = "ÚLTIMA LETRA",
+                        timeLabel = endTimeLabel,
+                        lyricText = endText,
+                        accentColor = VersoGold,
+                        selected = pickTarget == LyricPickTarget.END,
+                        modifier = Modifier.weight(1f),
+                        onClick = { pickTarget = LyricPickTarget.END }
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    itemsIndexed(lines, key = { idx, line -> "${line.timeMs}_$idx" }) { _, line ->
+                    itemsIndexed(lines, key = { idx, line -> "${line.timeMs}_$idx" }) { idx, line ->
                         val effectiveStart = (line.timeMs - lyricsOffsetMs).coerceAtLeast(0L)
-                        val inClip = effectiveStart in clipStartMs..clipEndMs
+                        val inRange = idx in selectedStartIdx..selectedEndIdx
+                        val isStart = idx == selectedStartIdx
+                        val isEnd = idx == selectedEndIdx
 
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(
-                                    if (inClip) VersoAccent.copy(alpha = 0.16f) else VersoSurfaceElevated
+                                    if (inRange) VersoAccent.copy(alpha = 0.16f) else VersoSurfaceElevated
+                                )
+                                .border(
+                                    width = if (isStart || isEnd) 1.dp else 0.dp,
+                                    color = when {
+                                        isStart -> VersoAccent.copy(alpha = 0.7f)
+                                        isEnd -> VersoGold.copy(alpha = 0.7f)
+                                        else -> Color.Transparent
+                                    },
+                                    shape = RoundedCornerShape(12.dp)
                                 )
                                 .clickable {
-                                    onSelectStartMs(effectiveStart)
-                                    onDismiss()
+                                    if (pickTarget == LyricPickTarget.START) {
+                                        selectedStartIdx = idx
+                                        if (selectedEndIdx < idx) {
+                                            selectedEndIdx = idx
+                                        }
+                                        pickTarget = LyricPickTarget.END
+                                    } else {
+                                        if (idx < selectedStartIdx) {
+                                            selectedStartIdx = idx
+                                        } else {
+                                            selectedEndIdx = idx
+                                        }
+                                    }
                                 }
                                 .padding(horizontal = 12.dp, vertical = 11.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            if (inClip) {
+                            if (inRange) {
                                 Box(
                                     modifier = Modifier
                                         .width(3.dp)
                                         .height(22.dp)
                                         .clip(RoundedCornerShape(2.dp))
-                                        .background(VersoAccent)
+                                        .background(if (isEnd && !isStart) VersoGold else VersoAccent)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                             }
@@ -292,21 +379,138 @@ fun LyricLinePickerSheet(
                                 text = formatMs(effectiveStart),
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (inClip) VersoAccent else VersoTextSecondary
+                                color = when {
+                                    isEnd && !isStart -> VersoGold
+                                    inRange -> VersoAccent
+                                    else -> VersoTextSecondary
+                                }
                             )
                             Spacer(modifier = Modifier.width(10.dp))
                             Text(
                                 text = line.text,
                                 color = Color.White,
-                                fontWeight = if (inClip) FontWeight.SemiBold else FontWeight.Normal,
+                                fontWeight = if (inRange) FontWeight.SemiBold else FontWeight.Normal,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
                             )
+                            if (isStart || isEnd) {
+                                Spacer(modifier = Modifier.width(8.dp))
+                                val badgeText = when {
+                                    isStart && isEnd -> "INICIO • FIN"
+                                    isStart -> "INICIO"
+                                    else -> "FIN"
+                                }
+                                val badgeColor = if (isEnd && !isStart) VersoGold else VersoAccent
+                                Text(
+                                    text = badgeText,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = badgeColor,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(badgeColor.copy(alpha = 0.18f))
+                                        .padding(horizontal = 6.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (computedRange != null) {
+                    val lineCount = (computedRange.endIndex - computedRange.startIndex + 1).coerceAtLeast(1)
+                    val secLabel = ((computedRange.durationMs + 500L) / 1000L).coerceAtLeast(1L)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 12.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(VersoSurfaceElevated)
+                            .border(1.dp, VersoBorder, RoundedCornerShape(16.dp))
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "${formatMs(computedRange.startMs)} — ${formatMs(computedRange.endMs)} • ${secLabel}s",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
+                            )
+                            Text(
+                                text = "$lineCount ${if (lineCount == 1) "verso" else "versos"} seleccionados",
+                                fontSize = 11.sp,
+                                color = VersoTextSecondary
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Button(
+                            onClick = {
+                                onSelectRange(computedRange.startMs, computedRange.durationMs)
+                                onDismiss()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = VersoAccent),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text("Aplicar tramo", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun LyricBoundTargetCard(
+    label: String,
+    timeLabel: String,
+    lyricText: String,
+    accentColor: Color,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(if (selected) accentColor.copy(alpha = 0.14f) else VersoSurfaceElevated)
+            .border(
+                width = 1.dp,
+                color = if (selected) accentColor else VersoBorder,
+                shape = RoundedCornerShape(12.dp)
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = label,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = accentColor
+            )
+            Text(
+                text = timeLabel,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = VersoTextSecondary
+            )
+        }
+        Spacer(modifier = Modifier.height(3.dp))
+        Text(
+            text = lyricText.ifBlank { "Sin letra" },
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            color = Color.White,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }

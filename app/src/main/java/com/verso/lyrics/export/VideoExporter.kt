@@ -19,6 +19,8 @@ import androidx.core.content.FileProvider
 import com.verso.lyrics.audio.AudioBeatAnalyzer
 import com.verso.lyrics.audio.BeatEnvelope
 import com.verso.lyrics.model.LyricLine
+import com.verso.lyrics.model.MAX_CLIP_DURATION_MS
+import com.verso.lyrics.model.MIN_CLIP_DURATION_MS
 import com.verso.lyrics.model.StoryConfig
 import com.verso.lyrics.render.LyricFrameRenderer
 import com.verso.lyrics.render.SubjectSegmenter
@@ -50,7 +52,13 @@ class VideoExporter(private val context: Context) {
     ): ExportResult = withContext(Dispatchers.Default) {
         val track = config.track ?: error("Selecciona una canción primero")
         val clipStartMs = config.clipStartMs.coerceAtLeast(0L)
-        val clipDurationMs = config.clipDurationMs.coerceIn(3_000L, 60_000L)
+        val maxDur = if (track.durationMs > clipStartMs) {
+            (track.durationMs - clipStartMs).coerceAtMost(MAX_CLIP_DURATION_MS)
+        } else {
+            MAX_CLIP_DURATION_MS
+        }
+        val minDur = MIN_CLIP_DURATION_MS.coerceAtMost(maxDur.coerceAtLeast(1L))
+        val clipDurationMs = config.clipDurationMs.coerceIn(minDur, maxDur.coerceAtLeast(minDur))
         val resolvedBeatEnvelope = if (config.beatPulseEnabled) {
             beatEnvelope ?: AudioBeatAnalyzer.analyzeClip(context, track.contentUri, clipStartMs, clipDurationMs)
         } else {

@@ -33,6 +33,8 @@ import com.verso.lyrics.model.LyricStyle
 import com.verso.lyrics.model.LyricsCandidate
 import com.verso.lyrics.model.LyricsFetchResult
 import com.verso.lyrics.model.LyricsState
+import com.verso.lyrics.model.MAX_CLIP_DURATION_MS
+import com.verso.lyrics.model.MIN_CLIP_DURATION_MS
 import com.verso.lyrics.model.PhotoFilter
 import com.verso.lyrics.model.StoryConfig
 import com.verso.lyrics.render.SubjectSegmenter
@@ -477,7 +479,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun setClipDuration(durationMs: Long) {
         val track = _config.value.track
         val clampedDur = if (track != null) {
-            durationMs.coerceIn(5_000L, track.durationMs.coerceAtLeast(5_000L))
+            val minDur = MIN_CLIP_DURATION_MS.coerceAtMost(track.durationMs.coerceAtLeast(1L))
+            durationMs.coerceIn(minDur, track.durationMs.coerceAtLeast(minDur))
         } else {
             durationMs
         }
@@ -488,6 +491,27 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 clipStartMs = it.clipStartMs.coerceIn(0L, maxStart)
             )
         }
+        if (_config.value.beatPulseEnabled) {
+            analyzeBeatForCurrentClip(debounceMs = 250L)
+        }
+    }
+
+    fun setClipRange(startMs: Long, durationMs: Long) {
+        val track = _config.value.track ?: return
+        val maxStart = (track.durationMs - MIN_CLIP_DURATION_MS).coerceAtLeast(0L)
+        val clampedStart = startMs.coerceIn(0L, maxStart)
+        val remaining = (track.durationMs - clampedStart).coerceAtLeast(1L)
+        val maxDur = remaining.coerceAtMost(MAX_CLIP_DURATION_MS)
+        val minDur = MIN_CLIP_DURATION_MS.coerceAtMost(maxDur)
+        val clampedDur = durationMs.coerceIn(minDur, maxDur)
+        _config.update {
+            it.copy(
+                clipStartMs = clampedStart,
+                clipDurationMs = clampedDur
+            )
+        }
+        player.seekTo(clampedStart)
+        _currentPositionMs.value = clampedStart
         if (_config.value.beatPulseEnabled) {
             analyzeBeatForCurrentClip(debounceMs = 250L)
         }
@@ -597,7 +621,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val cfg = _config.value
         val track = cfg.track ?: return
         val startMs = cfg.clipStartMs.coerceAtLeast(0L)
-        val durationMs = cfg.clipDurationMs.coerceIn(3_000L, 60_000L)
+        val durationMs = cfg.clipDurationMs.coerceIn(MIN_CLIP_DURATION_MS, MAX_CLIP_DURATION_MS)
         beatJob?.cancel()
         beatJob = viewModelScope.launch {
             if (debounceMs > 0L) delay(debounceMs)
