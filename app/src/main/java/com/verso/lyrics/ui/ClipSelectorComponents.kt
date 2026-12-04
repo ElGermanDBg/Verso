@@ -200,6 +200,7 @@ fun LyricLinePickerSheet(
     lyricsOffsetMs: Int,
     onSelectRange: (startMs: Long, durationMs: Long) -> Unit,
     onOpenSearchLyrics: () -> Unit,
+    onOpenLyricsEditor: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -285,6 +286,15 @@ fun LyricLinePickerSheet(
                             onOpenSearchLyrics()
                         }) {
                             Text("Buscar letra sincronizada")
+                        }
+                        if (onOpenLyricsEditor != null) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            androidx.compose.material3.OutlinedButton(onClick = {
+                                onDismiss()
+                                onOpenLyricsEditor()
+                            }) {
+                                Text("Escribir o sincronizar letra")
+                            }
                         }
                     }
                 }

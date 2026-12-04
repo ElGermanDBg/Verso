@@ -12,7 +12,13 @@ enum class LyricStyle(val label: String) {
     HIGHLIGHT("Etiqueta"),
     CINEMA("Cine"),
     STACK("Apilado"),
-    POSTER("Póster")
+    POSTER("Póster"),
+    SPOT("Golpe"),
+    MARKER("Resaltador"),
+    SPLIT("Editorial"),
+    ECHO("Eco"),
+    COLLAGE("Collage"),
+    GLASS("Cristal")
 }
 
 /** Animaciones de entrada y ritmo para el verso activo. */
@@ -33,7 +39,39 @@ enum class LyricEffect(val label: String) {
     GLITCH("Glitch"),
     GRADIENT("Degradado"),
     SHADOW_3D("3D"),
-    HOLLOW_OVERLAP("Doble capa")
+    HOLLOW_OVERLAP("Doble capa"),
+    VHS_CHROMA("VHS"),
+    NEON_FLICKER("Parpadeo"),
+    HOLLOW("Hueco"),
+    MIRROR("Reflejo")
+}
+
+/** Efectos atmosféricos aplicados sobre la escena completa. */
+enum class SceneEffect(val label: String) {
+    NONE("Ninguno"),
+    FILM_GRAIN("Grano cine"),
+    VHS_RETRO("VHS"),
+    PARTICLES("Partículas"),
+    SNOW("Nieve"),
+    BEAT_FLASH("Destello")
+}
+
+/** Recorte y orientación normalizados (0..1) aplicados a la foto original. */
+data class PhotoCropRect(
+    val left: Float = 0f,
+    val top: Float = 0f,
+    val right: Float = 1f,
+    val bottom: Float = 1f,
+    val rotationDeg: Int = 0,
+    val flipHorizontal: Boolean = false
+) {
+    val isDefault: Boolean
+        get() = left <= 0.001f &&
+            top <= 0.001f &&
+            right >= 0.999f &&
+            bottom >= 0.999f &&
+            ((rotationDeg % 360) + 360) % 360 == 0 &&
+            !flipHorizontal
 }
 
 /** Filtros de color aplicados a la foto de fondo. */
@@ -82,6 +120,33 @@ enum class LyricFont(val label: String, @FontRes val fontRes: Int) {
     MAQUINA("Máquina", R.font.font_maquina)
 }
 
+/** Relación de aspecto soportada para el lienzo y la exportación MP4/PNG. */
+enum class StoryAspectRatio(
+    val label: String,
+    val ratio: Float,
+    val widthHigh: Int,
+    val heightHigh: Int,
+    val widthFast: Int,
+    val heightFast: Int
+) {
+    STORY_9_16("9:16", 9f / 16f, 1080, 1920, 720, 1280),
+    FEED_4_5("4:5", 4f / 5f, 1080, 1344, 720, 896),
+    SQUARE_1_1("1:1", 1f, 1080, 1080, 720, 720)
+}
+
+/** Calidad de exportación de video. */
+enum class ExportQuality(val label: String) {
+    HIGH("1080p HD"),
+    FAST("720p Rápido")
+}
+
+/** Estilo visual de la tarjeta de canción sobre el lienzo. */
+enum class SongBadgeStyle(val label: String) {
+    PILL("Clásica"),
+    MINIMAL("Minimal"),
+    VINYL("Vinilo")
+}
+
 /** Configuración completa de una historia musical editable y exportable a MP4. */
 data class StoryConfig(
     val photoUri: Uri? = null,
@@ -105,5 +170,16 @@ data class StoryConfig(
     val lyricRotationDeg: Float = 0f,
     val lyricsBehindSubject: Boolean = false,
     val beatPulseEnabled: Boolean = false,
-    val strokes: List<DrawingStroke> = emptyList()
+    val strokes: List<DrawingStroke> = emptyList(),
+    val aspectRatio: StoryAspectRatio = StoryAspectRatio.STORY_9_16,
+    val exportQuality: ExportQuality = ExportQuality.HIGH,
+    val songBadgeStyle: SongBadgeStyle = SongBadgeStyle.PILL,
+    val showVisualizer: Boolean = false,
+    val photoMotionEnabled: Boolean = false,
+    val photoScale: Float = 1.0f,
+    val photoOffsetX: Float = 0f,
+    val photoOffsetY: Float = 0f,
+    val sceneEffect: SceneEffect = SceneEffect.NONE,
+    val backgroundBlur: Float = 0f,
+    val photoCrop: PhotoCropRect = PhotoCropRect()
 )

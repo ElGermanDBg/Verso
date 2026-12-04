@@ -32,6 +32,8 @@ import com.verso.lyrics.model.LyricFont
 import com.verso.lyrics.model.LyricLine
 import com.verso.lyrics.model.LyricStyle
 import com.verso.lyrics.model.PhotoFilter
+import com.verso.lyrics.model.SceneEffect
+import com.verso.lyrics.model.SongBadgeStyle
 import com.verso.lyrics.model.StoryConfig
 import com.verso.lyrics.model.activeLyricIndex
 import java.util.concurrent.ConcurrentHashMap
@@ -53,6 +55,17 @@ object LyricFrameRenderer {
 
     /** Stamp procedural de tiza 96×96 con porosidad orgánica de papel y estrías direccionales. */
     private val chalkStampBitmap: Bitmap by lazy { createChalkStampBitmap(96) }
+
+    /** Textura de grano de película 128×128 precalculada. */
+    private val grainTileBitmap: Bitmap by lazy { createGrainTileBitmap(128) }
+
+    private data class BlurCacheEntry(
+        val key: String,
+        val bitmap: Bitmap
+    )
+
+    @Volatile
+    private var blurCache: BlurCacheEntry? = null
 
     private data class AnimatedLineFrame(
         val text: CharSequence,
@@ -77,11 +90,31 @@ object LyricFrameRenderer {
         maskOverlayBitmap: Bitmap? = null,
         showMaskOverlay: Boolean = false,
         showCenterGuides: Boolean = false,
-        beatPulse: Float = 0f
+        beatPulse: Float = 0f,
+        clipProgress: Float = 0f
     ) {
         if (width <= 0 || height <= 0) return
 
-        drawBackground(canvas, width, height, photoBitmap, config.backgroundDim, config.photoFilter)
+        val motionZoom = if (config.photoMotionEnabled) {
+            1f + 0.08f * clipProgress.coerceIn(0f, 1f) +
+                (if (config.beatPulseEnabled) beatPulse.coerceIn(0f, 1f) * 0.025f else 0f)
+        } else {
+            1f
+        }
+
+        drawBackground(
+            canvas = canvas,
+            width = width,
+            height = height,
+            photoBitmap = photoBitmap,
+            dim = config.backgroundDim,
+            photoFilter = config.photoFilter,
+            photoScale = config.photoScale,
+            photoOffsetX = config.photoOffsetX,
+            photoOffsetY = config.photoOffsetY,
+            motionZoom = motionZoom,
+            backgroundBlur = config.backgroundBlur
+        )
 
         if (config.strokes.isNotEmpty()) {
             drawStrokes(canvas, width, height, config.strokes)
@@ -116,11 +149,15 @@ object LyricFrameRenderer {
         val hasForeground = config.lyricsBehindSubject && foregroundBitmap != null && !foregroundBitmap.isRecycled
         if (hasForeground) {
             val fg = foregroundBitmap!!
-            val dstRect = computeCenterCropRect(
-                fg.width.toFloat(),
-                fg.height.toFloat(),
-                width,
-                height
+            val dstRect = computePhotoRect(
+                srcW = fg.width.toFloat(),
+                srcH = fg.height.toFloat(),
+                dstW = width,
+                dstH = height,
+                photoScale = config.photoScale,
+                photoOffsetX = config.photoOffsetX,
+                photoOffsetY = config.photoOffsetY,
+                motionZoom = motionZoom
             )
             val fgPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
                 colorFilter = colorFilterForForeground(config.photoFilter, config.backgroundDim)
@@ -144,6 +181,18 @@ object LyricFrameRenderer {
             }
         }
 
+        if (config.sceneEffect != SceneEffect.NONE) {
+            drawSceneEffect(
+                canvas = canvas,
+                width = width,
+                height = height,
+                effect = config.sceneEffect,
+                positionMs = positionMs,
+                accentColor = config.accentColor,
+                beatPulse = beatPulse
+            )
+        }
+
         if (config.showSongBadge && config.track != null) {
             drawSongBadge(
                 canvas = canvas,
@@ -153,17 +202,34 @@ object LyricFrameRenderer {
                 artist = config.track.artist,
                 albumArt = albumArtBitmap,
                 accentColor = config.accentColor,
-                font = resolveTypeface(context, config.font)
+                font = resolveTypeface(context, config.font),
+                badgeStyle = config.songBadgeStyle,
+                positionMs = positionMs
+            )
+        }
+
+        if (config.showVisualizer && config.track != null) {
+            drawAudioVisualizer(
+                canvas = canvas,
+                width = width,
+                height = height,
+                positionMs = positionMs,
+                accentColor = config.accentColor,
+                beatPulse = beatPulse
             )
         }
 
         // Vista previa en rosa translúcido de la máscara al editar el contorno
         if (showMaskOverlay && maskOverlayBitmap != null && !maskOverlayBitmap.isRecycled) {
-            val dstRect = computeCenterCropRect(
-                maskOverlayBitmap.width.toFloat(),
-                maskOverlayBitmap.height.toFloat(),
-                width,
-                height
+            val dstRect = computePhotoRect(
+                srcW = maskOverlayBitmap.width.toFloat(),
+                srcH = maskOverlayBitmap.height.toFloat(),
+                dstW = width,
+                dstH = height,
+                photoScale = config.photoScale,
+                photoOffsetX = config.photoOffsetX,
+                photoOffsetY = config.photoOffsetY,
+                motionZoom = 1f
             )
             val overlayPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
                 colorFilter = PorterDuffColorFilter(Color.argb(125, 255, 92, 138), PorterDuff.Mode.SRC_IN)
@@ -439,13 +505,60 @@ object LyricFrameRenderer {
         }
     }
 
-    internal fun computeCenterCropRect(srcW: Float, srcH: Float, dstW: Int, dstH: Int): RectF {
-        val scale = max(dstW / srcW, dstH / srcH)
-        val scaledW = srcW * scale
-        val scaledH = srcH * scale
-        val left = (dstW - scaledW) / 2f
-        val top = (dstH - scaledH) / 2f
+    internal fun computeCenterCropRect(srcW: Float, srcH: Float, dstW: Int, dstH: Int): RectF =
+        computePhotoRect(srcW, srcH, dstW, dstH)
+
+    internal fun computePhotoRect(
+        srcW: Float,
+        srcH: Float,
+        dstW: Int,
+        dstH: Int,
+        photoScale: Float = 1f,
+        photoOffsetX: Float = 0f,
+        photoOffsetY: Float = 0f,
+        motionZoom: Float = 1f
+    ): RectF {
+        val baseScale = max(dstW / srcW.coerceAtLeast(1f), dstH / srcH.coerceAtLeast(1f))
+        val totalScale = baseScale * photoScale.coerceIn(1f, 2.5f) * motionZoom.coerceIn(1f, 1.25f)
+        val scaledW = srcW * totalScale
+        val scaledH = srcH * totalScale
+        val overflowX = ((scaledW - dstW) / 2f).coerceAtLeast(0f)
+        val overflowY = ((scaledH - dstH) / 2f).coerceAtLeast(0f)
+        val shiftX = photoOffsetX.coerceIn(-1f, 1f) * overflowX
+        val shiftY = photoOffsetY.coerceIn(-1f, 1f) * overflowY
+        val left = (dstW - scaledW) / 2f + shiftX
+        val top = (dstH - scaledH) / 2f + shiftY
         return RectF(left, top, left + scaledW, top + scaledH)
+    }
+
+    private fun createGrainTileBitmap(size: Int): Bitmap {
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val pixels = IntArray(size * size)
+        for (y in 0 until size) {
+            for (x in 0 until size) {
+                val n = deterministicHash(x, y, 137)
+                val v = (n * 255f).toInt().coerceIn(0, 255)
+                val alpha = if (n > 0.5f) ((n - 0.5f) * 2f * 90f).toInt() else ((0.5f - n) * 2f * 70f).toInt()
+                pixels[y * size + x] = Color.argb(alpha.coerceIn(0, 100), v, v, v)
+            }
+        }
+        bmp.setPixels(pixels, 0, size, 0, 0, size, size)
+        return bmp
+    }
+
+    private fun getBlurredPhoto(source: Bitmap, blurAmount: Float): Bitmap {
+        val bucket = (blurAmount.coerceIn(0f, 1f) * 20f).toInt().coerceIn(1, 20)
+        val key = "${System.identityHashCode(source)}_${source.width}x${source.height}_$bucket"
+        blurCache?.let { if (it.key == key && !it.bitmap.isRecycled) return it.bitmap }
+
+        val downFactor = 0.22f - (bucket / 20f) * 0.16f // 0.22 down to 0.06
+        val smallW = (source.width * downFactor).toInt().coerceIn(24, source.width)
+        val smallH = (source.height * downFactor).toInt().coerceIn(24, source.height)
+        val small = Bitmap.createScaledBitmap(source, smallW, smallH, true)
+        val blurred = Bitmap.createScaledBitmap(small, source.width, source.height, true)
+        if (small !== blurred && small !== source) small.recycle()
+        blurCache = BlurCacheEntry(key, blurred)
+        return blurred
     }
 
     private fun drawBackground(
@@ -454,14 +567,33 @@ object LyricFrameRenderer {
         height: Int,
         photoBitmap: Bitmap?,
         dim: Float,
-        photoFilter: PhotoFilter
+        photoFilter: PhotoFilter,
+        photoScale: Float = 1f,
+        photoOffsetX: Float = 0f,
+        photoOffsetY: Float = 0f,
+        motionZoom: Float = 1f,
+        backgroundBlur: Float = 0f
     ) {
         if (photoBitmap != null && !photoBitmap.isRecycled) {
-            val dstRect = computeCenterCropRect(photoBitmap.width.toFloat(), photoBitmap.height.toFloat(), width, height)
+            val activeBitmap = if (backgroundBlur > 0.02f) {
+                getBlurredPhoto(photoBitmap, backgroundBlur)
+            } else {
+                photoBitmap
+            }
+            val dstRect = computePhotoRect(
+                srcW = activeBitmap.width.toFloat(),
+                srcH = activeBitmap.height.toFloat(),
+                dstW = width,
+                dstH = height,
+                photoScale = photoScale,
+                photoOffsetX = photoOffsetX,
+                photoOffsetY = photoOffsetY,
+                motionZoom = motionZoom
+            )
             val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
                 colorFilter = colorFilterFor(photoFilter)
             }
-            canvas.drawBitmap(photoBitmap, null, dstRect, paint)
+            canvas.drawBitmap(activeBitmap, null, dstRect, paint)
         } else {
             val bgPaint = Paint().apply {
                 shader = LinearGradient(
@@ -556,7 +688,9 @@ object LyricFrameRenderer {
         artist: String,
         albumArt: Bitmap?,
         accentColor: Int,
-        font: Typeface
+        font: Typeface,
+        badgeStyle: SongBadgeStyle,
+        positionMs: Long
     ) {
         val marginH = width * 0.055f
         val marginTop = height * 0.055f
@@ -568,53 +702,157 @@ object LyricFrameRenderer {
             color = Color.WHITE
             textSize = width * 0.035f
             typeface = font
+            if (badgeStyle == SongBadgeStyle.MINIMAL) {
+                setShadowLayer(width * 0.01f, 0f, width * 0.003f, Color.argb(170, 0, 0, 0))
+            }
         }
         val artistPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = ColorUtils.setAlphaComponent(Color.WHITE, 195)
             textSize = width * 0.028f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+            if (badgeStyle == SongBadgeStyle.MINIMAL) {
+                setShadowLayer(width * 0.008f, 0f, width * 0.002f, Color.argb(170, 0, 0, 0))
+            }
         }
 
         val truncTitle = ellipsize(title, titlePaint, maxTextW)
         val truncArtist = ellipsize(artist, artistPaint, maxTextW)
-        val textW = max(titlePaint.measureText(truncTitle), artistPaint.measureText(truncArtist))
-        val pillW = min(width - marginH * 2f, pad + artSize + pad * 0.8f + textW + pad * 1.3f)
-        val pillH = artSize + pad * 1.4f
-        val rect = RectF(marginH, marginTop, marginH + pillW, marginTop + pillH)
 
-        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(150, 16, 16, 24)
-        }
-        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-            strokeWidth = max(1.5f, width * 0.0022f)
-            color = ColorUtils.setAlphaComponent(accentColor, 150)
-        }
-        val radius = pillH * 0.34f
-        canvas.drawRoundRect(rect, radius, radius, bgPaint)
-        canvas.drawRoundRect(rect, radius, radius, borderPaint)
+        when (badgeStyle) {
+            SongBadgeStyle.MINIMAL -> {
+                val barW = max(3f, width * 0.007f)
+                val barH = titlePaint.textSize + artistPaint.textSize * 1.15f
+                val barRect = RectF(marginH, marginTop, marginH + barW, marginTop + barH)
+                val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accentColor }
+                canvas.drawRoundRect(barRect, barW / 2f, barW / 2f, barPaint)
 
-        val artLeft = rect.left + pad * 0.7f
-        val artTop = rect.top + (pillH - artSize) / 2f
-        val artRect = RectF(artLeft, artTop, artLeft + artSize, artTop + artSize)
-        val artCorner = artSize * 0.22f
+                val textX = barRect.right + pad * 0.7f
+                canvas.drawText(truncTitle, textX, marginTop + titlePaint.textSize * 0.85f, titlePaint)
+                canvas.drawText(
+                    truncArtist,
+                    textX,
+                    marginTop + titlePaint.textSize + artistPaint.textSize * 0.98f,
+                    artistPaint
+                )
+            }
+            SongBadgeStyle.VINYL -> {
+                val discSize = artSize * 1.08f
+                val cx = marginH + discSize / 2f
+                val cy = marginTop + discSize / 2f
+                val discPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.argb(230, 18, 18, 26)
+                }
+                val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.STROKE
+                    strokeWidth = max(1.5f, width * 0.0025f)
+                    color = ColorUtils.setAlphaComponent(accentColor, 190)
+                }
+                canvas.drawCircle(cx, cy, discSize / 2f, discPaint)
+                canvas.drawCircle(cx, cy, discSize / 2f, ringPaint)
 
-        canvas.save()
-        val clipPath = Path().apply {
-            addRoundRect(artRect, artCorner, artCorner, Path.Direction.CW)
-        }
-        canvas.clipPath(clipPath)
-        if (albumArt != null && !albumArt.isRecycled) {
-            canvas.drawBitmap(albumArt, null, artRect, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
-        } else {
-            canvas.drawRect(artRect, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accentColor })
-        }
-        canvas.restore()
+                val angleDeg = ((positionMs % 6_000L) / 6_000f) * 360f
+                val artRect = RectF(
+                    cx - discSize * 0.40f,
+                    cy - discSize * 0.40f,
+                    cx + discSize * 0.40f,
+                    cy + discSize * 0.40f
+                )
+                canvas.save()
+                canvas.rotate(angleDeg, cx, cy)
+                val circleClip = Path().apply {
+                    addCircle(cx, cy, discSize * 0.40f, Path.Direction.CW)
+                }
+                canvas.clipPath(circleClip)
+                if (albumArt != null && !albumArt.isRecycled) {
+                    canvas.drawBitmap(albumArt, null, artRect, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+                } else {
+                    canvas.drawCircle(cx, cy, discSize * 0.40f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accentColor })
+                }
+                canvas.restore()
+                // Centro del vinilo
+                canvas.drawCircle(cx, cy, discSize * 0.09f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF0A0A0F.toInt() })
 
-        val textX = artRect.right + pad * 0.8f
-        val centerY = rect.centerY()
-        canvas.drawText(truncTitle, textX, centerY - titlePaint.textSize * 0.14f, titlePaint)
-        canvas.drawText(truncArtist, textX, centerY + artistPaint.textSize * 1.05f, artistPaint)
+                val textX = marginH + discSize + pad * 0.85f
+                canvas.drawText(truncTitle, textX, cy - titlePaint.textSize * 0.14f, titlePaint)
+                canvas.drawText(truncArtist, textX, cy + artistPaint.textSize * 1.05f, artistPaint)
+            }
+            SongBadgeStyle.PILL -> {
+                val textW = max(titlePaint.measureText(truncTitle), artistPaint.measureText(truncArtist))
+                val pillW = min(width - marginH * 2f, pad + artSize + pad * 0.8f + textW + pad * 1.3f)
+                val pillH = artSize + pad * 1.4f
+                val rect = RectF(marginH, marginTop, marginH + pillW, marginTop + pillH)
+
+                val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.argb(150, 16, 16, 24)
+                }
+                val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    style = Paint.Style.STROKE
+                    strokeWidth = max(1.5f, width * 0.0022f)
+                    color = ColorUtils.setAlphaComponent(accentColor, 150)
+                }
+                val radius = pillH * 0.34f
+                canvas.drawRoundRect(rect, radius, radius, bgPaint)
+                canvas.drawRoundRect(rect, radius, radius, borderPaint)
+
+                val artLeft = rect.left + pad * 0.7f
+                val artTop = rect.top + (pillH - artSize) / 2f
+                val artRect = RectF(artLeft, artTop, artLeft + artSize, artTop + artSize)
+                val artCorner = artSize * 0.22f
+
+                canvas.save()
+                val clipPath = Path().apply {
+                    addRoundRect(artRect, artCorner, artCorner, Path.Direction.CW)
+                }
+                canvas.clipPath(clipPath)
+                if (albumArt != null && !albumArt.isRecycled) {
+                    canvas.drawBitmap(albumArt, null, artRect, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+                } else {
+                    canvas.drawRect(artRect, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accentColor })
+                }
+                canvas.restore()
+
+                val textX = artRect.right + pad * 0.8f
+                val centerY = rect.centerY()
+                canvas.drawText(truncTitle, textX, centerY - titlePaint.textSize * 0.14f, titlePaint)
+                canvas.drawText(truncArtist, textX, centerY + artistPaint.textSize * 1.05f, artistPaint)
+            }
+        }
+    }
+
+    private fun drawAudioVisualizer(
+        canvas: Canvas,
+        width: Int,
+        height: Int,
+        positionMs: Long,
+        accentColor: Int,
+        beatPulse: Float
+    ) {
+        val barCount = 24
+        val totalW = width * 0.56f
+        val startX = (width - totalW) / 2f
+        val slotW = totalW / barCount
+        val barW = max(3f, slotW * 0.55f)
+        val baseY = height * 0.905f
+        val maxBarH = height * 0.052f
+        val minBarH = max(4f, height * 0.006f)
+        val pulseBoost = 0.45f + 0.55f * beatPulse.coerceIn(0f, 1f)
+        val t = positionMs / 160.0
+
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = ColorUtils.setAlphaComponent(accentColor, 205)
+        }
+        val rect = RectF()
+        val half = (barCount - 1) / 2f
+
+        for (i in 0 until barCount) {
+            val distNorm = abs(i - half) / half.coerceAtLeast(1f)
+            val centerWeight = 1f - 0.55f * distNorm
+            val wave = ((sin(t + i * 0.65) + 1.0) * 0.5 * 0.65 + (sin(t * 1.7 - i * 0.9) + 1.0) * 0.5 * 0.35).toFloat()
+            val barH = minBarH + (maxBarH - minBarH) * wave * centerWeight * pulseBoost
+            val cx = startX + i * slotW + slotW * 0.5f
+            rect.set(cx - barW / 2f, baseY - barH, cx + barW / 2f, baseY)
+            canvas.drawRoundRect(rect, barW / 2f, barW / 2f, paint)
+        }
     }
 
     private fun computeAnimation(
@@ -749,6 +987,12 @@ object LyricFrameRenderer {
             LyricStyle.CINEMA -> drawCinemaStyle(canvas, width, config, lines, activeIdx, posMs, typeface, outlinePassOnly)
             LyricStyle.STACK -> drawStackStyle(canvas, width, config, lines, activeIdx, posMs, typeface, outlinePassOnly)
             LyricStyle.POSTER -> drawPosterStyle(canvas, width, config, lines, activeIdx, posMs, typeface, outlinePassOnly)
+            LyricStyle.SPOT -> drawSpotStyle(canvas, width, config, lines, activeIdx, posMs, typeface, outlinePassOnly)
+            LyricStyle.MARKER -> drawMarkerStyle(canvas, width, config, lines, activeIdx, posMs, typeface, outlinePassOnly)
+            LyricStyle.SPLIT -> drawSplitStyle(canvas, width, config, lines, activeIdx, posMs, typeface, outlinePassOnly)
+            LyricStyle.ECHO -> drawEchoStyle(canvas, width, config, lines, activeIdx, posMs, typeface, outlinePassOnly)
+            LyricStyle.COLLAGE -> drawCollageStyle(canvas, width, config, lines, activeIdx, posMs, typeface, outlinePassOnly)
+            LyricStyle.GLASS -> drawGlassStyle(canvas, width, config, lines, activeIdx, posMs, typeface, outlinePassOnly)
         }
 
         canvas.restore()
@@ -873,6 +1117,75 @@ object LyricFrameRenderer {
                     canvas.restore()
                 }
                 buildLayout(text, paint, maxWidth, alignment, lineSpacingMult).draw(canvas)
+            }
+            LyricEffect.VHS_CHROMA -> {
+                val shift = max(2f, paint.textSize * 0.042f)
+                val redPaint = TextPaint(paint).apply {
+                    color = ColorUtils.setAlphaComponent(0xFFFF2A6D.toInt(), (safeAlpha * 0.72f).toInt())
+                    clearShadowLayer()
+                }
+                val bluePaint = TextPaint(paint).apply {
+                    color = ColorUtils.setAlphaComponent(0xFF05D9E8.toInt(), (safeAlpha * 0.72f).toInt())
+                    clearShadowLayer()
+                }
+                canvas.save()
+                canvas.translate(-shift, 0f)
+                buildLayout(text, redPaint, maxWidth, alignment, lineSpacingMult).draw(canvas)
+                canvas.restore()
+                canvas.save()
+                canvas.translate(shift, 0f)
+                buildLayout(text, bluePaint, maxWidth, alignment, lineSpacingMult).draw(canvas)
+                canvas.restore()
+                val mainLayout = buildLayout(text, paint, maxWidth, alignment, lineSpacingMult)
+                mainLayout.draw(canvas)
+                val scanPaint = Paint().apply {
+                    color = Color.argb(65, 0, 0, 0)
+                    strokeWidth = max(1f, paint.textSize * 0.03f)
+                }
+                var y = 0f
+                val stepY = max(4f, paint.textSize * 0.11f)
+                while (y < mainLayout.height) {
+                    canvas.drawLine(0f, y, maxWidth.toFloat(), y, scanPaint)
+                    y += stepY
+                }
+            }
+            LyricEffect.NEON_FLICKER -> {
+                val frameBucket = (posMs / 70L).toInt()
+                val flick = if (deterministicHash(frameBucket, 9, 31) > 0.82f) 0.42f else 1.0f
+                val outerAlpha = (safeAlpha * flick).toInt().coerceIn(40, 255)
+                val outerPaint = TextPaint(paint).apply {
+                    color = ColorUtils.setAlphaComponent(paint.color, outerAlpha)
+                    setShadowLayer(paint.textSize * 0.52f, 0f, 0f, ColorUtils.setAlphaComponent(config.accentColor, outerAlpha))
+                }
+                val innerPaint = TextPaint(paint).apply {
+                    color = ColorUtils.setAlphaComponent(paint.color, outerAlpha)
+                    setShadowLayer(paint.textSize * 0.18f, 0f, 0f, ColorUtils.setAlphaComponent(Color.WHITE, outerAlpha))
+                }
+                buildLayout(text, outerPaint, maxWidth, alignment, lineSpacingMult).draw(canvas)
+                buildLayout(text, innerPaint, maxWidth, alignment, lineSpacingMult).draw(canvas)
+            }
+            LyricEffect.HOLLOW -> {
+                val hollowPaint = TextPaint(paint).apply {
+                    style = Paint.Style.STROKE
+                    strokeJoin = Paint.Join.ROUND
+                    strokeWidth = max(2.2f, paint.textSize * 0.065f)
+                    color = ColorUtils.setAlphaComponent(config.textColor, safeAlpha)
+                    setShadowLayer(paint.textSize * 0.12f, 0f, paint.textSize * 0.04f, Color.argb(175, 0, 0, 0))
+                }
+                buildLayout(text, hollowPaint, maxWidth, alignment, lineSpacingMult).draw(canvas)
+            }
+            LyricEffect.MIRROR -> {
+                val mainLayout = buildLayout(text, paint, maxWidth, alignment, lineSpacingMult)
+                mainLayout.draw(canvas)
+                val mirrorPaint = TextPaint(paint).apply {
+                    color = ColorUtils.setAlphaComponent(paint.color, (safeAlpha * 0.32f).toInt().coerceIn(0, 255))
+                    clearShadowLayer()
+                }
+                canvas.save()
+                canvas.translate(0f, mainLayout.height * 1.62f)
+                canvas.scale(1f, -0.58f)
+                buildLayout(text, mirrorPaint, maxWidth, alignment, lineSpacingMult).draw(canvas)
+                canvas.restore()
             }
         }
     }
@@ -1265,6 +1578,459 @@ object LyricFrameRenderer {
         canvas.translate(-maxWidth / 2f, -layout.height / 2f)
         drawStyledLayout(canvas, upperText, paint, maxWidth, config, posMs, anim.alpha, outlinePassOnly, lineSpacingMult = 0.94f)
         canvas.restore()
+    }
+
+    private fun drawSpotStyle(
+        canvas: Canvas,
+        canvasWidth: Int,
+        config: StoryConfig,
+        lines: List<LyricLine>,
+        activeIdx: Int,
+        posMs: Long,
+        typeface: Typeface,
+        outlinePassOnly: Boolean = false
+    ) {
+        val currentIdx = activeIdx.coerceAtLeast(0)
+        val currentLine = lines[currentIdx]
+        val nextTime = lines.getOrNull(currentIdx + 1)?.timeMs ?: (currentLine.timeMs + 3_000L)
+        val lineDuration = (nextTime - currentLine.timeMs).coerceIn(600L, 4_500L)
+        val elapsed = (posMs - currentLine.timeMs).coerceAtLeast(0L)
+
+        val words = currentLine.text.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val chunks = if (words.isEmpty()) listOf(currentLine.text) else words.chunked(2).map { it.joinToString(" ") }
+        val chunkDur = (lineDuration.toFloat() / chunks.size.coerceAtLeast(1)).coerceAtLeast(220f)
+        val chunkIdx = (elapsed / chunkDur).toInt().coerceIn(0, chunks.lastIndex)
+        val chunkElapsed = elapsed - (chunkIdx * chunkDur)
+        val popT = (chunkElapsed / 180f).coerceIn(0f, 1f)
+        val popScale = 0.84f + 0.16f * easeOutBack(popT)
+        val chunkText = chunks[chunkIdx].uppercase()
+
+        val maxWidth = (canvasWidth * 0.88f).toInt().coerceAtLeast(100)
+        val paint = createTextPaint(
+            color = config.textColor,
+            textSize = canvasWidth * 0.095f,
+            typeface = typeface,
+            shadowRadius = canvasWidth * 0.02f,
+            shadowColor = Color.argb(190, 0, 0, 0)
+        )
+        val layout = buildLayout(chunkText, paint, maxWidth, Layout.Alignment.ALIGN_CENTER, lineSpacingMult = 0.96f)
+        canvas.save()
+        canvas.scale(popScale, popScale)
+        canvas.translate(-maxWidth / 2f, -layout.height / 2f)
+        drawStyledLayout(canvas, chunkText, paint, maxWidth, config, posMs, 255, outlinePassOnly, lineSpacingMult = 0.96f)
+        canvas.restore()
+    }
+
+    private fun drawMarkerStyle(
+        canvas: Canvas,
+        canvasWidth: Int,
+        config: StoryConfig,
+        lines: List<LyricLine>,
+        activeIdx: Int,
+        posMs: Long,
+        typeface: Typeface,
+        outlinePassOnly: Boolean = false
+    ) {
+        val maxWidth = (canvasWidth * 0.82f).toInt().coerceAtLeast(100)
+        val currentIdx = activeIdx.coerceAtLeast(0)
+        val currentLine = lines[currentIdx]
+        val nextTime = lines.getOrNull(currentIdx + 1)?.timeMs ?: (currentLine.timeMs + 3_000L)
+        val lineDuration = (nextTime - currentLine.timeMs).coerceIn(600L, 4_500L)
+        val elapsed = (posMs - currentLine.timeMs).coerceAtLeast(0L)
+        val sweep = (elapsed / (lineDuration * 0.85f)).coerceIn(0f, 1f)
+        val anim = computeAnimation(canvasWidth, config, lines, currentIdx, posMs)
+
+        val paint = createTextPaint(
+            color = ColorUtils.setAlphaComponent(config.textColor, anim.alpha),
+            textSize = canvasWidth * 0.058f,
+            typeface = typeface,
+            shadowRadius = anim.glowRadius,
+            shadowColor = anim.glowColor
+        )
+        val layout = buildLayout(anim.text, paint, maxWidth, layoutAlignmentFor(config.textAlignment))
+        val padH = canvasWidth * 0.025f
+        val padV = canvasWidth * 0.015f
+
+        canvas.save()
+        canvas.translate(0f, anim.offsetY)
+        canvas.scale(anim.scale, anim.scale)
+        if (!outlinePassOnly) {
+            val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = ColorUtils.setAlphaComponent(config.accentColor, (anim.alpha * 0.86f).toInt().coerceIn(40, 235))
+            }
+            val barLeft = -maxWidth / 2f - padH
+            val barW = (maxWidth + padH * 2f) * sweep
+            val barRect = RectF(barLeft, -layout.height / 2f - padV, barLeft + barW, layout.height / 2f + padV)
+            canvas.drawRoundRect(barRect, canvasWidth * 0.022f, canvasWidth * 0.022f, barPaint)
+        }
+        canvas.translate(-maxWidth / 2f, -layout.height / 2f)
+        drawStyledLayout(canvas, anim.text, paint, maxWidth, config, posMs, anim.alpha, outlinePassOnly)
+        canvas.restore()
+    }
+
+    private fun drawSplitStyle(
+        canvas: Canvas,
+        canvasWidth: Int,
+        config: StoryConfig,
+        lines: List<LyricLine>,
+        activeIdx: Int,
+        posMs: Long,
+        typeface: Typeface,
+        outlinePassOnly: Boolean = false
+    ) {
+        val currentIdx = activeIdx.coerceAtLeast(0)
+        val currentLine = lines[currentIdx]
+        val elapsed = (posMs - currentLine.timeMs).coerceAtLeast(0L)
+        val t = easeOutCubic((elapsed / 320f).coerceIn(0f, 1f))
+        val words = currentLine.text.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val mid = (words.size + 1) / 2
+        val topText = if (words.size >= 2) words.take(mid).joinToString(" ").uppercase() else currentLine.text.uppercase()
+        val bottomText = if (words.size >= 2) words.drop(mid).joinToString(" ") else ""
+
+        val maxWidth = (canvasWidth * 0.84f).toInt().coerceAtLeast(100)
+        val align = layoutAlignmentFor(config.textAlignment)
+        val topPaint = createTextPaint(
+            color = ColorUtils.setAlphaComponent(config.textColor, (255 * t).toInt().coerceIn(50, 255)),
+            textSize = canvasWidth * 0.068f,
+            typeface = typeface,
+            shadowRadius = canvasWidth * 0.014f,
+            shadowColor = Color.argb(170, 0, 0, 0)
+        )
+        val bottomPaint = createTextPaint(
+            color = ColorUtils.setAlphaComponent(config.accentColor, (255 * t).toInt().coerceIn(50, 255)),
+            textSize = canvasWidth * 0.050f,
+            typeface = typeface,
+            shadowRadius = canvasWidth * 0.012f,
+            shadowColor = Color.argb(160, 0, 0, 0)
+        )
+
+        val topLayout = buildLayout(topText, topPaint, maxWidth, align)
+        val bottomLayout = if (bottomText.isNotEmpty()) buildLayout(bottomText, bottomPaint, maxWidth, align) else null
+        val gap = canvasWidth * 0.016f
+        val totalH = topLayout.height + (bottomLayout?.let { it.height + gap } ?: 0f)
+        val slideOffset = (1f - t) * (canvasWidth * 0.14f)
+
+        canvas.save()
+        canvas.translate(-maxWidth / 2f - slideOffset, -totalH / 2f)
+        drawStyledLayout(canvas, topText, topPaint, maxWidth, config, posMs, (255 * t).toInt(), outlinePassOnly)
+        canvas.restore()
+
+        if (bottomLayout != null) {
+            canvas.save()
+            canvas.translate(-maxWidth / 2f + slideOffset, -totalH / 2f + topLayout.height + gap)
+            drawStyledLayout(canvas, bottomText, bottomPaint, maxWidth, config, posMs, (255 * t).toInt(), outlinePassOnly)
+            canvas.restore()
+        }
+    }
+
+    private fun drawEchoStyle(
+        canvas: Canvas,
+        canvasWidth: Int,
+        config: StoryConfig,
+        lines: List<LyricLine>,
+        activeIdx: Int,
+        posMs: Long,
+        typeface: Typeface,
+        outlinePassOnly: Boolean = false
+    ) {
+        val maxWidth = (canvasWidth * 0.86f).toInt().coerceAtLeast(100)
+        val currentIdx = activeIdx.coerceAtLeast(0)
+        val anim = computeAnimation(canvasWidth, config, lines, currentIdx, posMs)
+        val align = layoutAlignmentFor(config.textAlignment)
+
+        val mainPaint = createTextPaint(
+            color = ColorUtils.setAlphaComponent(config.textColor, anim.alpha),
+            textSize = canvasWidth * 0.062f,
+            typeface = typeface,
+            shadowRadius = anim.glowRadius,
+            shadowColor = anim.glowColor
+        )
+        val mainLayout = buildLayout(anim.text, mainPaint, maxWidth, align)
+        val stepY = mainLayout.height * 0.88f
+
+        if (!outlinePassOnly) {
+            for (layer in listOf(-2, -1, 1, 2)) {
+                val echoAlpha = if (abs(layer) == 1) 115 else 52
+                val echoPaint = TextPaint(mainPaint).apply {
+                    style = Paint.Style.STROKE
+                    strokeWidth = max(1.5f, mainPaint.textSize * 0.035f)
+                    color = ColorUtils.setAlphaComponent(config.accentColor, echoAlpha)
+                    clearShadowLayer()
+                }
+                canvas.save()
+                canvas.translate(-maxWidth / 2f, -mainLayout.height / 2f + layer * stepY + anim.offsetY)
+                buildLayout(anim.text, echoPaint, maxWidth, align).draw(canvas)
+                canvas.restore()
+            }
+        }
+
+        canvas.save()
+        canvas.translate(0f, anim.offsetY)
+        canvas.scale(anim.scale, anim.scale)
+        canvas.translate(-maxWidth / 2f, -mainLayout.height / 2f)
+        drawStyledLayout(canvas, anim.text, mainPaint, maxWidth, config, posMs, anim.alpha, outlinePassOnly)
+        canvas.restore()
+    }
+
+    private fun drawCollageStyle(
+        canvas: Canvas,
+        canvasWidth: Int,
+        config: StoryConfig,
+        lines: List<LyricLine>,
+        activeIdx: Int,
+        posMs: Long,
+        typeface: Typeface,
+        outlinePassOnly: Boolean = false
+    ) {
+        val currentIdx = activeIdx.coerceAtLeast(0)
+        val anim = computeAnimation(canvasWidth, config, lines, currentIdx, posMs)
+        val words = anim.text.toString().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (words.isEmpty()) return
+
+        val textPaint = createTextPaint(
+            color = Color.WHITE,
+            textSize = canvasWidth * 0.048f,
+            typeface = typeface,
+            shadowRadius = 0f,
+            shadowColor = Color.TRANSPARENT
+        )
+        val padH = canvasWidth * 0.028f
+        val padV = canvasWidth * 0.016f
+        val gapX = canvasWidth * 0.022f
+        val gapY = canvasWidth * 0.024f
+        val maxRowW = canvasWidth * 0.82f
+
+        val rows = mutableListOf<List<Pair<Int, String>>>()
+        var currentRow = mutableListOf<Pair<Int, String>>()
+        var rowW = 0f
+        words.forEachIndexed { idx, w ->
+            val chipW = textPaint.measureText(w) + padH * 2f
+            if (currentRow.isNotEmpty() && rowW + gapX + chipW > maxRowW) {
+                rows.add(currentRow)
+                currentRow = mutableListOf()
+                rowW = 0f
+            }
+            currentRow.add(idx to w)
+            rowW += (if (currentRow.size > 1) gapX else 0f) + chipW
+        }
+        if (currentRow.isNotEmpty()) rows.add(currentRow)
+
+        val chipH = textPaint.textSize + padV * 2f
+        val totalH = rows.size * chipH + (rows.size - 1).coerceAtLeast(0) * gapY
+        var y = -totalH / 2f + anim.offsetY
+
+        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val rect = RectF()
+        val corner = canvasWidth * 0.016f
+
+        for (row in rows) {
+            val totalRowW = row.sumOf { (textPaint.measureText(it.second) + padH * 2f).toDouble() }.toFloat() +
+                (row.size - 1).coerceAtLeast(0) * gapX
+            var x = -totalRowW / 2f
+            for ((idx, word) in row) {
+                val wordW = textPaint.measureText(word)
+                val chipW = wordW + padH * 2f
+                val cx = x + chipW / 2f
+                val cy = y + chipH / 2f
+                val rot = (deterministicHash(currentIdx, idx, 55) - 0.5f) * 7.5f
+                val useAccent = idx % 3 == 1
+                val bgCol = when {
+                    useAccent -> config.accentColor
+                    idx % 2 == 0 -> Color.WHITE
+                    else -> Color.rgb(18, 18, 26)
+                }
+                val fgCol = if (ColorUtils.calculateLuminance(bgCol) > 0.55) Color.rgb(18, 18, 24) else Color.WHITE
+
+                canvas.save()
+                canvas.rotate(rot, cx, cy)
+                if (!outlinePassOnly) {
+                    bgPaint.color = ColorUtils.setAlphaComponent(bgCol, anim.alpha)
+                    rect.set(x, y, x + chipW, y + chipH)
+                    canvas.drawRoundRect(rect, corner, corner, bgPaint)
+                }
+                textPaint.color = ColorUtils.setAlphaComponent(fgCol, anim.alpha)
+                val baseline = cy + textPaint.textSize * 0.34f
+                canvas.drawText(word, x + padH, baseline, textPaint)
+                canvas.restore()
+
+                x += chipW + gapX
+            }
+            y += chipH + gapY
+        }
+    }
+
+    private fun drawGlassStyle(
+        canvas: Canvas,
+        canvasWidth: Int,
+        config: StoryConfig,
+        lines: List<LyricLine>,
+        activeIdx: Int,
+        posMs: Long,
+        typeface: Typeface,
+        outlinePassOnly: Boolean = false
+    ) {
+        val maxTextW = (canvasWidth * 0.74f).toInt().coerceAtLeast(100)
+        val currentIdx = activeIdx.coerceAtLeast(0)
+        val currentLine = lines[currentIdx]
+        val nextTime = lines.getOrNull(currentIdx + 1)?.timeMs ?: (currentLine.timeMs + 3_000L)
+        val lineDuration = (nextTime - currentLine.timeMs).coerceIn(600L, 4_500L)
+        val progress = ((posMs - currentLine.timeMs).coerceAtLeast(0L) / lineDuration.toFloat()).coerceIn(0f, 1f)
+        val anim = computeAnimation(canvasWidth, config, lines, currentIdx, posMs)
+
+        val paint = createTextPaint(
+            color = ColorUtils.setAlphaComponent(config.textColor, anim.alpha),
+            textSize = canvasWidth * 0.050f,
+            typeface = typeface,
+            shadowRadius = 0f,
+            shadowColor = Color.TRANSPARENT
+        )
+        val layout = buildLayout(anim.text, paint, maxTextW, layoutAlignmentFor(config.textAlignment))
+        val padH = canvasWidth * 0.055f
+        val padV = canvasWidth * 0.038f
+        val boxW = maxTextW + padH * 2f
+        val boxH = layout.height + padV * 2f
+        val boxRect = RectF(-boxW / 2f, -boxH / 2f, boxW / 2f, boxH / 2f)
+        val radius = canvasWidth * 0.042f
+
+        canvas.save()
+        canvas.translate(0f, anim.offsetY)
+        canvas.scale(anim.scale, anim.scale)
+        if (!outlinePassOnly) {
+            val glassBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(135, 16, 18, 28) }
+            val glassBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = max(1.5f, canvasWidth * 0.0025f)
+                color = Color.argb(75, 255, 255, 255)
+            }
+            canvas.drawRoundRect(boxRect, radius, radius, glassBg)
+            canvas.drawRoundRect(boxRect, radius, radius, glassBorder)
+
+            val trackMargin = padH * 0.7f
+            val trackY = boxRect.bottom - padV * 0.42f
+            val trackW = boxW - trackMargin * 2f
+            val trackH = max(3f, canvasWidth * 0.006f)
+            val trackBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(55, 255, 255, 255) }
+            val trackFg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = config.accentColor }
+            canvas.drawRoundRect(
+                RectF(-trackW / 2f, trackY, trackW / 2f, trackY + trackH),
+                trackH / 2f,
+                trackH / 2f,
+                trackBg
+            )
+            canvas.drawRoundRect(
+                RectF(-trackW / 2f, trackY, -trackW / 2f + trackW * progress, trackY + trackH),
+                trackH / 2f,
+                trackH / 2f,
+                trackFg
+            )
+        }
+        canvas.translate(-maxTextW / 2f, -layout.height / 2f - padV * 0.1f)
+        drawStyledLayout(canvas, anim.text, paint, maxTextW, config, posMs, anim.alpha, outlinePassOnly)
+        canvas.restore()
+    }
+
+    private fun drawSceneEffect(
+        canvas: Canvas,
+        width: Int,
+        height: Int,
+        effect: SceneEffect,
+        positionMs: Long,
+        accentColor: Int,
+        beatPulse: Float
+    ) {
+        when (effect) {
+            SceneEffect.NONE -> Unit
+            SceneEffect.FILM_GRAIN -> {
+                val tile = grainTileBitmap
+                val step = tile.width
+                val frame = (positionMs / 50L).toInt()
+                val offX = -((deterministicHash(frame, 1, 19) * step).toInt())
+                val offY = -((deterministicHash(frame, 2, 23) * step).toInt())
+                val paint = Paint().apply { alpha = 42 }
+                var y = offY
+                while (y < height) {
+                    var x = offX
+                    while (x < width) {
+                        canvas.drawBitmap(tile, x.toFloat(), y.toFloat(), paint)
+                        x += step
+                    }
+                    y += step
+                }
+            }
+            SceneEffect.VHS_RETRO -> {
+                val scanPaint = Paint().apply {
+                    color = Color.argb(38, 0, 0, 0)
+                    strokeWidth = max(1f, height * 0.0014f)
+                }
+                val stepY = max(6f, height * 0.0055f)
+                var y = 0f
+                while (y < height) {
+                    canvas.drawLine(0f, y, width.toFloat(), y, scanPaint)
+                    y += stepY
+                }
+                val frame = (positionMs / 90L).toInt()
+                if (deterministicHash(frame, 7, 41) > 0.7f) {
+                    val lineY = deterministicHash(frame, 8, 43) * height
+                    val glitchLine = Paint().apply {
+                        color = Color.argb(65, 255, 255, 255)
+                        strokeWidth = max(2f, height * 0.0025f)
+                    }
+                    canvas.drawLine(0f, lineY, width.toFloat(), lineY, glitchLine)
+                }
+            }
+            SceneEffect.PARTICLES -> {
+                val pPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+                val pulseScale = 1f + beatPulse.coerceIn(0f, 1f) * 0.45f
+                val tSec = positionMs / 1000f
+                for (i in 0 until 26) {
+                    val baseX = deterministicHash(i, 1, 7) * width
+                    val speedY = 0.04f + deterministicHash(i, 2, 11) * 0.07f
+                    val startY = deterministicHash(i, 3, 13)
+                    val yFrac = ((startY - tSec * speedY) % 1f + 1f) % 1f
+                    val sway = sin(tSec * 1.4f + i) * (width * 0.018f)
+                    val r = (width * (0.003f + deterministicHash(i, 4, 17) * 0.006f)) * pulseScale
+                    val alpha = (95 + deterministicHash(i, 5, 29) * 115).toInt().coerceIn(50, 220)
+                    pPaint.color = if (i % 3 == 0) {
+                        ColorUtils.setAlphaComponent(accentColor, alpha)
+                    } else {
+                        Color.argb(alpha, 255, 255, 255)
+                    }
+                    canvas.drawCircle(baseX + sway, yFrac * height, r, pPaint)
+                }
+            }
+            SceneEffect.SNOW -> {
+                val sPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+                val tSec = positionMs / 1000f
+                for (i in 0 until 32) {
+                    val baseX = deterministicHash(i, 10, 3) * width
+                    val speedY = 0.05f + deterministicHash(i, 11, 5) * 0.08f
+                    val startY = deterministicHash(i, 12, 7)
+                    val yFrac = (startY + tSec * speedY) % 1f
+                    val sway = sin(tSec * 1.8f + i * 0.7f) * (width * 0.022f)
+                    val r = width * (0.0028f + deterministicHash(i, 13, 9) * 0.0052f)
+                    val alpha = (110 + deterministicHash(i, 14, 15) * 120).toInt().coerceIn(70, 235)
+                    sPaint.color = Color.argb(alpha, 255, 255, 255)
+                    canvas.drawCircle(baseX + sway, yFrac * height, r, sPaint)
+                }
+            }
+            SceneEffect.BEAT_FLASH -> {
+                val intensity = if (beatPulse > 0.01f) {
+                    beatPulse.coerceIn(0f, 1f)
+                } else {
+                    ((sin(positionMs / 260.0) + 1.0) * 0.5).toFloat() * 0.35f
+                }
+                val flashAlpha = (intensity * 105f).toInt().coerceIn(0, 115)
+                if (flashAlpha > 0) {
+                    val borderW = width * 0.06f
+                    val flashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        style = Paint.Style.STROKE
+                        strokeWidth = borderW
+                        color = ColorUtils.setAlphaComponent(accentColor, flashAlpha)
+                    }
+                    canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), flashPaint)
+                }
+            }
+        }
     }
 
     private fun toUppercasePreservingSpans(source: CharSequence): CharSequence {

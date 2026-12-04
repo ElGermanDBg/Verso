@@ -23,6 +23,7 @@ import com.verso.lyrics.export.VideoExporter
 import com.verso.lyrics.model.BrushStyle
 import com.verso.lyrics.model.DrawingPoint
 import com.verso.lyrics.model.DrawingStroke
+import com.verso.lyrics.model.ExportQuality
 import com.verso.lyrics.model.LocalTrack
 import com.verso.lyrics.model.LyricAlignment
 import com.verso.lyrics.model.LyricAnimation
@@ -35,8 +36,14 @@ import com.verso.lyrics.model.LyricsFetchResult
 import com.verso.lyrics.model.LyricsState
 import com.verso.lyrics.model.MAX_CLIP_DURATION_MS
 import com.verso.lyrics.model.MIN_CLIP_DURATION_MS
+import com.verso.lyrics.model.PhotoCropRect
 import com.verso.lyrics.model.PhotoFilter
+import com.verso.lyrics.model.SceneEffect
+import com.verso.lyrics.model.SongBadgeStyle
+import com.verso.lyrics.model.StoryAspectRatio
 import com.verso.lyrics.model.StoryConfig
+import com.verso.lyrics.model.distributeUnsyncedLyrics
+import com.verso.lyrics.render.PhotoCropUtils
 import com.verso.lyrics.render.SubjectSegmenter
 import com.verso.lyrics.update.AppUpdateManager
 import com.verso.lyrics.update.GithubReleaseInfo
@@ -110,6 +117,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _currentPositionMs = MutableStateFlow(0L)
     val currentPositionMs: StateFlow<Long> = _currentPositionMs.asStateFlow()
+
+    private val _rawPhotoBitmap = MutableStateFlow<Bitmap?>(null)
+    val rawPhotoBitmap: StateFlow<Bitmap?> = _rawPhotoBitmap.asStateFlow()
 
     private val _photoBitmap = MutableStateFlow<Bitmap?>(null)
     val photoBitmap: StateFlow<Bitmap?> = _photoBitmap.asStateFlow()
@@ -218,9 +228,18 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectPhoto(uri: Uri) {
-        _config.update { it.copy(photoUri = uri) }
+        _config.update {
+            it.copy(
+                photoUri = uri,
+                photoScale = 1.0f,
+                photoOffsetX = 0f,
+                photoOffsetY = 0f,
+                photoCrop = PhotoCropRect()
+            )
+        }
         viewModelScope.launch {
             val bmp = withContext(Dispatchers.IO) { decodeBitmap(uri, 1080, 1920) }
+            _rawPhotoBitmap.value = bmp
             _photoBitmap.value = bmp
             if (bmp != null) {
                 val extracted = withContext(Dispatchers.Default) {
@@ -460,6 +479,19 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun pausePlayback() {
+        if (player.isPlaying) {
+            player.pause()
+        }
+    }
+
+    fun seekToPosition(posMs: Long) {
+        val track = _config.value.track ?: return
+        val clamped = posMs.coerceIn(0L, track.durationMs.coerceAtLeast(0L))
+        player.seekTo(clamped)
+        _currentPositionMs.value = clamped
+    }
+
     fun setClipStart(startMs: Long) {
         val track = _config.value.track ?: return
         val maxStart = (track.durationMs - _config.value.clipDurationMs).coerceAtLeast(0L)
@@ -640,7 +672,13 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         photoFilter = enumOrDefault(prefs.getString("photoFilter", null), PhotoFilter.NONE),
         textAlignment = enumOrDefault(prefs.getString("textAlignment", null), LyricAlignment.CENTER),
         showSongBadge = prefs.getBoolean("showSongBadge", true),
-        beatPulseEnabled = prefs.getBoolean("beatPulseEnabled", false)
+        beatPulseEnabled = prefs.getBoolean("beatPulseEnabled", false),
+        aspectRatio = enumOrDefault(prefs.getString("aspectRatio", null), StoryAspectRatio.STORY_9_16),
+        exportQuality = enumOrDefault(prefs.getString("exportQuality", null), ExportQuality.HIGH),
+        songBadgeStyle = enumOrDefault(prefs.getString("songBadgeStyle", null), SongBadgeStyle.PILL),
+        showVisualizer = prefs.getBoolean("showVisualizer", false),
+        photoMotionEnabled = prefs.getBoolean("photoMotionEnabled", false),
+        sceneEffect = enumOrDefault(prefs.getString("sceneEffect", null), SceneEffect.NONE)
     )
 
     private inline fun <reified T : Enum<T>> enumOrDefault(raw: String?, fallback: T): T =
@@ -689,7 +727,118 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun setTextColor(color: Int) = _config.update { it.copy(textColor = color) }
     fun setAccentColor(color: Int) = _config.update { it.copy(accentColor = color) }
     fun setBackgroundDim(dim: Float) = _config.update { it.copy(backgroundDim = dim.coerceIn(0f, 0.85f)) }
-    fun toggleSongBadge() = _config.update { it.copy(showSongBadge = !it.showSongBadge) }
+
+    fun toggleSongBadge() {
+        val next = !_config.value.showSongBadge
+        _config.update { it.copy(showSongBadge = next) }
+        prefs.edit().putBoolean("showSongBadge", next).apply()
+    }
+
+    fun setAspectRatio(ratio: StoryAspectRatio) {
+        _config.update { it.copy(aspectRatio = ratio) }
+        prefs.edit().putString("aspectRatio", ratio.name).apply()
+    }
+
+    fun setExportQuality(quality: ExportQuality) {
+        _config.update { it.copy(exportQuality = quality) }
+        prefs.edit().putString("exportQuality", quality.name).apply()
+    }
+
+    fun setSongBadgeStyle(style: SongBadgeStyle) {
+        _config.update { it.copy(songBadgeStyle = style) }
+        prefs.edit().putString("songBadgeStyle", style.name).apply()
+    }
+
+    fun toggleVisualizer() {
+        val next = !_config.value.showVisualizer
+        _config.update { it.copy(showVisualizer = next) }
+        prefs.edit().putBoolean("showVisualizer", next).apply()
+    }
+
+    fun togglePhotoMotion() {
+        val next = !_config.value.photoMotionEnabled
+        _config.update { it.copy(photoMotionEnabled = next) }
+        prefs.edit().putBoolean("photoMotionEnabled", next).apply()
+    }
+
+    fun setPhotoScale(scale: Float) {
+        _config.update { it.copy(photoScale = scale.coerceIn(1.0f, 2.2f)) }
+    }
+
+    fun setPhotoOffset(offsetX: Float, offsetY: Float) {
+        _config.update {
+            it.copy(
+                photoOffsetX = offsetX.coerceIn(-1f, 1f),
+                photoOffsetY = offsetY.coerceIn(-1f, 1f)
+            )
+        }
+    }
+
+    fun resetPhotoFraming() {
+        _config.update {
+            it.copy(photoScale = 1.0f, photoOffsetX = 0f, photoOffsetY = 0f)
+        }
+    }
+
+    fun setSceneEffect(effect: SceneEffect) {
+        _config.update { it.copy(sceneEffect = effect) }
+        prefs.edit().putString("sceneEffect", effect.name).apply()
+    }
+
+    fun setBackgroundBlur(blur: Float) {
+        _config.update { it.copy(backgroundBlur = blur.coerceIn(0f, 1f)) }
+    }
+
+    fun applyPhotoCrop(rawCrop: PhotoCropRect) {
+        val raw = _rawPhotoBitmap.value ?: return
+        val sanitized = PhotoCropUtils.sanitizeCropRect(rawCrop)
+        _config.update {
+            it.copy(
+                photoCrop = sanitized,
+                photoScale = 1.0f,
+                photoOffsetX = 0f,
+                photoOffsetY = 0f
+            )
+        }
+        viewModelScope.launch {
+            val cropped = withContext(Dispatchers.Default) {
+                PhotoCropUtils.applyCrop(raw, sanitized)
+            }
+            _photoBitmap.value = cropped
+            _foregroundBitmap.value = null
+            _subjectMaskBitmap.value = null
+            clearMaskUndoHistory()
+            _maskVersion.value += 1
+            _segmentationError.value = null
+            if (_config.value.lyricsBehindSubject) {
+                runSegmentation(cropped)
+            }
+        }
+    }
+
+    fun saveCustomLyrics(lines: List<LyricLine>, synced: Boolean) {
+        val track = _config.value.track
+        if (lines.isEmpty()) {
+            _lyricsState.value = LyricsState.NotFound
+            return
+        }
+        if (track != null) {
+            val saved = lyricsRepo.saveCustomLyrics(track, lines, synced)
+            _lyricsState.value = LyricsState.Available(saved.lines, saved.synced, saved.source)
+        } else {
+            val source = if (synced) "Letra editada (LRC)" else "Letra manual"
+            _lyricsState.value = LyricsState.Available(lines, synced, source)
+        }
+    }
+
+    fun resolveEffectiveLyrics(state: LyricsState, cfg: StoryConfig): List<LyricLine> {
+        val available = state as? LyricsState.Available ?: return emptyList()
+        return if (available.synced) {
+            available.lines
+        } else {
+            distributeUnsyncedLyrics(available.lines, cfg.clipStartMs, cfg.clipDurationMs)
+        }
+    }
 
     fun resetLyricTransform() = _config.update {
         it.copy(lyricPosX = 0.5f, lyricPosY = 0.55f, lyricScale = 1.0f, lyricRotationDeg = 0f)
@@ -757,10 +906,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             _exportState.value = ExportUiState.Error("Primero elige una canción de tu dispositivo.")
             return
         }
-        val lines: List<LyricLine> = when (val st = _lyricsState.value) {
-            is LyricsState.Available -> st.lines
-            else -> emptyList()
-        }
+        val lines = resolveEffectiveLyrics(_lyricsState.value, cfg)
         player.pause()
         exportJob?.cancel()
         exportJob = viewModelScope.launch {
@@ -773,6 +919,28 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 _exportState.value = ExportUiState.Success(result)
             }.onFailure { err ->
                 _exportState.value = ExportUiState.Error(err.message ?: "Error al exportar el video")
+            }
+        }
+    }
+
+    fun startSnapshotExport() {
+        val cfg = _config.value
+        if (cfg.photoUri == null && cfg.track == null) {
+            _exportState.value = ExportUiState.Error("Elige primero una foto o canción.")
+            return
+        }
+        val lines = resolveEffectiveLyrics(_lyricsState.value, cfg)
+        val posMs = _currentPositionMs.value
+        player.pause()
+        exportJob?.cancel()
+        exportJob = viewModelScope.launch {
+            _exportState.value = ExportUiState.Exporting(0.5f)
+            runCatching {
+                videoExporter.exportSnapshot(cfg, lines, posMs, _foregroundBitmap.value, _beatEnvelope.value)
+            }.onSuccess { result ->
+                _exportState.value = ExportUiState.Success(result)
+            }.onFailure { err ->
+                _exportState.value = ExportUiState.Error(err.message ?: "Error al guardar la imagen")
             }
         }
     }

@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.ImageDecoder
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
@@ -18,13 +19,17 @@ import android.view.Surface
 import androidx.core.content.FileProvider
 import com.verso.lyrics.audio.AudioBeatAnalyzer
 import com.verso.lyrics.audio.BeatEnvelope
+import com.verso.lyrics.model.ExportQuality
 import com.verso.lyrics.model.LyricLine
 import com.verso.lyrics.model.MAX_CLIP_DURATION_MS
 import com.verso.lyrics.model.MIN_CLIP_DURATION_MS
+import com.verso.lyrics.model.StoryAspectRatio
 import com.verso.lyrics.model.StoryConfig
 import com.verso.lyrics.render.LyricFrameRenderer
+import com.verso.lyrics.render.PhotoCropUtils
 import com.verso.lyrics.render.SubjectSegmenter
 import java.io.File
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlinx.coroutines.Dispatchers
@@ -34,7 +39,8 @@ import kotlinx.coroutines.withContext
 data class ExportResult(
     val galleryUri: Uri?,
     val shareUri: Uri,
-    val file: File
+    val file: File,
+    val isImage: Boolean = false
 )
 
 /**
@@ -64,7 +70,12 @@ class VideoExporter(private val context: Context) {
         } else {
             null
         }
-        val photoBitmap = config.photoUri?.let { loadBitmap(it, 1080, 1920) }
+        val rawPhotoBitmap = config.photoUri?.let { loadBitmap(it, 1080, 1920) }
+        val photoBitmap = rawPhotoBitmap?.let { raw ->
+            val cropped = PhotoCropUtils.applyCrop(raw, config.photoCrop)
+            if (cropped !== raw && !raw.isRecycled) raw.recycle()
+            cropped
+        }
         val albumArtBitmap = loadBitmap(track.albumArtUri, 256, 256)
         var createdLocalForeground = false
         val resolvedForeground: Bitmap? = when {
@@ -78,13 +89,14 @@ class VideoExporter(private val context: Context) {
         }
 
         val exportsDir = File(context.cacheDir, "exports").apply { mkdirs() }
+        cleanupOldExports(exportsDir)
         val outFile = File(exportsDir, "verso_${System.currentTimeMillis()}.mp4")
 
         var muxer: MediaMuxer? = null
         var muxerStarted = false
 
         try {
-            val (width, height, videoEncoder, inputSurface) = createVideoEncoder()
+            val (width, height, videoEncoder, inputSurface) = createVideoEncoder(config.aspectRatio, config.exportQuality)
             val activeMuxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             muxer = activeMuxer
 
@@ -174,6 +186,7 @@ class VideoExporter(private val context: Context) {
                     }
                     try {
                         val pulse = resolvedBeatEnvelope?.pulseAt(trackPosMs) ?: 0f
+                        val progressFrac = if (totalFrames > 1) frameIdx.toFloat() / (totalFrames - 1) else 0f
                         LyricFrameRenderer.drawFrame(
                             context = context,
                             canvas = canvas,
@@ -186,7 +199,8 @@ class VideoExporter(private val context: Context) {
                             albumArtBitmap = albumArtBitmap,
                             foregroundBitmap = resolvedForeground,
                             showCenterGuides = false,
-                            beatPulse = pulse
+                            beatPulse = pulse,
+                            clipProgress = progressFrac
                         )
                     } finally {
                         inputSurface.unlockCanvasAndPost(canvas)
@@ -251,6 +265,91 @@ class VideoExporter(private val context: Context) {
         }
     }
 
+    suspend fun exportSnapshot(
+        config: StoryConfig,
+        lines: List<LyricLine>,
+        positionMs: Long,
+        foregroundBitmap: Bitmap? = null,
+        beatEnvelope: BeatEnvelope? = null
+    ): ExportResult = withContext(Dispatchers.Default) {
+        val (width, height) = when (config.exportQuality) {
+            ExportQuality.HIGH -> config.aspectRatio.widthHigh to config.aspectRatio.heightHigh
+            ExportQuality.FAST -> config.aspectRatio.widthFast to config.aspectRatio.heightFast
+        }
+        val rawPhotoBitmap = config.photoUri?.let { loadBitmap(it, 1080, 1920) }
+        val photoBitmap = rawPhotoBitmap?.let { raw ->
+            val cropped = PhotoCropUtils.applyCrop(raw, config.photoCrop)
+            if (cropped !== raw && !raw.isRecycled) raw.recycle()
+            cropped
+        }
+        val albumArtBitmap = config.track?.let { loadBitmap(it.albumArtUri, 256, 256) }
+        var createdLocalForeground = false
+        val resolvedForeground: Bitmap? = when {
+            !config.lyricsBehindSubject -> null
+            foregroundBitmap != null && !foregroundBitmap.isRecycled -> foregroundBitmap
+            photoBitmap != null -> {
+                createdLocalForeground = true
+                SubjectSegmenter.extractForeground(photoBitmap)
+            }
+            else -> null
+        }
+
+        val exportsDir = File(context.cacheDir, "exports").apply { mkdirs() }
+        cleanupOldExports(exportsDir)
+        val outFile = File(exportsDir, "verso_${System.currentTimeMillis()}.png")
+
+        val frameBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        try {
+            val canvas = Canvas(frameBitmap)
+            val pulse = if (config.beatPulseEnabled) beatEnvelope?.pulseAt(positionMs) ?: 0f else 0f
+            val clipDur = config.clipDurationMs.coerceAtLeast(1L)
+            val clipProgress = ((positionMs - config.clipStartMs).toFloat() / clipDur.toFloat()).coerceIn(0f, 1f)
+            LyricFrameRenderer.drawFrame(
+                context = context,
+                canvas = canvas,
+                width = width,
+                height = height,
+                config = config,
+                lines = lines,
+                positionMs = positionMs,
+                photoBitmap = photoBitmap,
+                albumArtBitmap = albumArtBitmap,
+                foregroundBitmap = resolvedForeground,
+                showCenterGuides = false,
+                beatPulse = pulse,
+                clipProgress = clipProgress
+            )
+            FileOutputStream(outFile).use { fos ->
+                frameBitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)
+            }
+            val galleryUri = saveImageToGallery(outFile)
+            val shareUri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                outFile
+            )
+            ExportResult(galleryUri = galleryUri, shareUri = shareUri, file = outFile, isImage = true)
+        } catch (t: Throwable) {
+            runCatching { outFile.delete() }
+            throw t
+        } finally {
+            frameBitmap.recycle()
+            photoBitmap?.recycle()
+            albumArtBitmap?.recycle()
+            if (createdLocalForeground) resolvedForeground?.recycle()
+        }
+    }
+
+    private fun cleanupOldExports(exportsDir: File) {
+        runCatching {
+            exportsDir.listFiles()?.forEach { file ->
+                if (file.isFile && (file.name.endsWith(".mp4") || file.name.endsWith(".png"))) {
+                    file.delete()
+                }
+            }
+        }
+    }
+
     private data class VideoEncoderBundle(
         val width: Int,
         val height: Int,
@@ -258,14 +357,27 @@ class VideoExporter(private val context: Context) {
         val surface: Surface
     )
 
-    private fun createVideoEncoder(): VideoEncoderBundle {
-        val resolutions = listOf(1080 to 1920, 720 to 1280)
+    private fun createVideoEncoder(
+        aspectRatio: StoryAspectRatio,
+        quality: ExportQuality
+    ): VideoEncoderBundle {
+        val resolutions = when (quality) {
+            ExportQuality.HIGH -> listOf(
+                aspectRatio.widthHigh to aspectRatio.heightHigh,
+                aspectRatio.widthFast to aspectRatio.heightFast
+            )
+            ExportQuality.FAST -> listOf(
+                aspectRatio.widthFast to aspectRatio.heightFast
+            )
+        }
         var lastError: Throwable? = null
         for ((w, h) in resolutions) {
             try {
+                val areaRatio = (w * h).toFloat() / (1080f * 1920f)
+                val bitRate = (8_000_000f * areaRatio).toInt().coerceIn(3_000_000, 8_500_000)
                 val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
                     setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                    setInteger(MediaFormat.KEY_BIT_RATE, if (w >= 1080) 8_000_000 else 4_500_000)
+                    setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
                     setInteger(MediaFormat.KEY_FRAME_RATE, FPS)
                     setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                 }
@@ -333,8 +445,16 @@ class VideoExporter(private val context: Context) {
         onProgress: (Float) -> Unit,
         checkActive: () -> Unit
     ) {
-        val sampleRate = session.inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-        val rawChannels = session.inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+        val sampleRate = if (session.inputFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+            session.inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+        } else {
+            44100
+        }
+        val rawChannels = if (session.inputFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+            session.inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+        } else {
+            2
+        }
         val channels = rawChannels.coerceIn(1, 2)
 
         val encFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channels).apply {
@@ -348,8 +468,6 @@ class VideoExporter(private val context: Context) {
 
         val clipStartUs = clipStartMs * 1000L
         val clipEndUs = (clipStartMs + clipDurationMs) * 1000L
-        val fadeOutUs = 600_000L
-        val fadeStartUs = (clipEndUs - fadeOutUs).coerceAtLeast(clipStartUs)
 
         val decInfo = MediaCodec.BufferInfo()
         val encInfo = MediaCodec.BufferInfo()
@@ -390,10 +508,14 @@ class VideoExporter(private val context: Context) {
                             decBuf.position(decInfo.offset)
                             decBuf.get(pcmBytes)
 
-                            // Fade-out suave en los últimos 600ms
-                            if (decInfo.presentationTimeUs >= fadeStartUs) {
-                                val gain = ((clipEndUs - decInfo.presentationTimeUs).toFloat() / fadeOutUs).coerceIn(0f, 1f)
-                                applyGainPcm16(pcmBytes, gain)
+                            // Fade-in suave al inicio (350ms) y fade-out al final (600ms)
+                            val fadeGain = computeAudioFadeGain(
+                                ptsUs = decInfo.presentationTimeUs,
+                                clipStartUs = clipStartUs,
+                                clipEndUs = clipEndUs
+                            )
+                            if (fadeGain < 0.999f) {
+                                applyGainPcm16(pcmBytes, fadeGain)
                             }
 
                             var offset = 0
@@ -500,6 +622,27 @@ class VideoExporter(private val context: Context) {
         uri
     }.getOrNull()
 
+    private fun saveImageToGallery(sourceFile: File): Uri? = runCatching {
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, sourceFile.name)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Verso")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+        }
+        val resolver = context.contentResolver
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return@runCatching null
+        resolver.openOutputStream(uri)?.use { out ->
+            sourceFile.inputStream().use { input -> input.copyTo(out) }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+            resolver.update(uri, done, null, null)
+        }
+        uri
+    }.getOrNull()
+
     private fun loadBitmap(uri: Uri, reqWidth: Int, reqHeight: Int): Bitmap? = runCatching {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val source = ImageDecoder.createSource(context.contentResolver, uri)
@@ -524,7 +667,28 @@ class VideoExporter(private val context: Context) {
         }
     }.getOrNull()
 
-    private companion object {
+    internal companion object {
         const val FPS = 30
+
+        internal fun computeAudioFadeGain(
+            ptsUs: Long,
+            clipStartUs: Long,
+            clipEndUs: Long,
+            fadeInUs: Long = 350_000L,
+            fadeOutUs: Long = 600_000L
+        ): Float {
+            if (clipEndUs <= clipStartUs) return 1f
+            val inGain = if (fadeInUs > 0L) {
+                ((ptsUs - clipStartUs).toFloat() / fadeInUs.toFloat()).coerceIn(0f, 1f)
+            } else {
+                1f
+            }
+            val outGain = if (fadeOutUs > 0L) {
+                ((clipEndUs - ptsUs).toFloat() / fadeOutUs.toFloat()).coerceIn(0f, 1f)
+            } else {
+                1f
+            }
+            return minOf(inGain, outGain)
+        }
     }
 }

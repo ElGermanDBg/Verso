@@ -2,7 +2,9 @@ package com.verso.lyrics
 
 import com.verso.lyrics.audio.AudioBeatAnalyzer
 import com.verso.lyrics.audio.BeatEnvelope
+import com.verso.lyrics.export.VideoExporter
 import com.verso.lyrics.model.BrushStyle
+import com.verso.lyrics.model.ExportQuality
 import com.verso.lyrics.model.LrcParser
 import com.verso.lyrics.model.LyricAlignment
 import com.verso.lyrics.model.LyricAnimation
@@ -11,10 +13,18 @@ import com.verso.lyrics.model.LyricFont
 import com.verso.lyrics.model.LyricLine
 import com.verso.lyrics.model.LyricStyle
 import com.verso.lyrics.model.LyricsNormalizer
+import com.verso.lyrics.model.PhotoCropRect
 import com.verso.lyrics.model.PhotoFilter
+import com.verso.lyrics.model.SceneEffect
+import com.verso.lyrics.model.SongBadgeStyle
+import com.verso.lyrics.model.StoryAspectRatio
 import com.verso.lyrics.model.activeLyricIndex
 import com.verso.lyrics.model.computeLyricClipRange
+import com.verso.lyrics.model.distributeUnsyncedLyrics
+import com.verso.lyrics.model.formatLyricsAsLrc
+import com.verso.lyrics.model.parseManualLyricsInput
 import com.verso.lyrics.model.resolveClipLyricBounds
+import com.verso.lyrics.render.PhotoCropUtils
 import com.verso.lyrics.render.SubjectSegmenter
 import com.verso.lyrics.ui.VERSO_PRESETS
 import org.junit.Assert.assertEquals
@@ -64,12 +74,13 @@ class LrcParserAndNormalizerTest {
     @Test
     fun storyStylesFontsAndAnimationsAreAvailable() {
         assertEquals(6, LyricFont.entries.size)
-        assertEquals(7, LyricStyle.entries.size)
+        assertEquals(13, LyricStyle.entries.size)
         assertEquals(6, LyricAnimation.entries.size)
-        assertEquals(7, LyricEffect.entries.size)
+        assertEquals(11, LyricEffect.entries.size)
         assertEquals(4, BrushStyle.entries.size)
         assertEquals(6, PhotoFilter.entries.size)
         assertEquals(3, LyricAlignment.entries.size)
+        assertEquals(6, SceneEffect.entries.size)
     }
 
     @Test
@@ -219,5 +230,80 @@ class LrcParserAndNormalizerTest {
         assertEquals(40_000L, lastLine.startMs)
         assertEquals(43_000L, lastLine.endMs)
         assertEquals(3_000L, lastLine.durationMs)
+    }
+
+    @Test
+    fun distributeUnsyncedLyricsSpreadsLinesEvenly() {
+        assertEquals(0, distributeUnsyncedLyrics(emptyList(), 5_000L, 15_000L).size)
+
+        val single = distributeUnsyncedLyrics(listOf(LyricLine(0L, "Única")), 5_000L, 15_000L)
+        assertEquals(1, single.size)
+        assertEquals(5_000L, single[0].timeMs)
+
+        val multi = distributeUnsyncedLyrics(
+            listOf(LyricLine(0L, "A"), LyricLine(0L, "B"), LyricLine(0L, "C")),
+            startMs = 10_000L,
+            durationMs = 15_000L
+        )
+        assertEquals(listOf(10_000L, 15_000L, 20_000L), multi.map { it.timeMs })
+    }
+
+    @Test
+    fun formatAndParseManualLyricsRoundTrip() {
+        val synced = listOf(LyricLine(12_340L, "Hola mundo"), LyricLine(65_000L, "Adiós"))
+        val lrcText = formatLyricsAsLrc(synced, synced = true)
+        val (parsedSynced, isSynced) = parseManualLyricsInput(lrcText)
+        assertEquals(true, isSynced)
+        assertEquals(2, parsedSynced.size)
+        assertEquals(12_340L, parsedSynced[0].timeMs)
+        assertEquals("Adiós", parsedSynced[1].text)
+
+        val (parsedPlain, isPlainSynced) = parseManualLyricsInput("Verso uno\n\nVerso dos")
+        assertEquals(false, isPlainSynced)
+        assertEquals(2, parsedPlain.size)
+        assertEquals("Verso uno", parsedPlain[0].text)
+        assertEquals(0L, parsedPlain[1].timeMs)
+    }
+
+    @Test
+    fun storyAspectRatioAndExportEnumsAreValid() {
+        assertEquals(3, StoryAspectRatio.entries.size)
+        assertEquals(2, ExportQuality.entries.size)
+        assertEquals(3, SongBadgeStyle.entries.size)
+        StoryAspectRatio.entries.forEach { ratio ->
+            assertEquals(0, ratio.widthHigh % 8)
+            assertEquals(0, ratio.heightHigh % 8)
+            assertEquals(0, ratio.widthFast % 8)
+            assertEquals(0, ratio.heightFast % 8)
+        }
+    }
+
+    @Test
+    fun computeAudioFadeGainRampsInAndOutSmoothly() {
+        val startUs = 10_000_000L
+        val endUs = 25_000_000L
+        assertEquals(0.0f, VideoExporter.computeAudioFadeGain(startUs, startUs, endUs), 0.001f)
+        assertEquals(0.5f, VideoExporter.computeAudioFadeGain(startUs + 175_000L, startUs, endUs), 0.02f)
+        assertEquals(1.0f, VideoExporter.computeAudioFadeGain(startUs + 5_000_000L, startUs, endUs), 0.001f)
+        assertEquals(0.5f, VideoExporter.computeAudioFadeGain(endUs - 300_000L, startUs, endUs), 0.02f)
+        assertEquals(0.0f, VideoExporter.computeAudioFadeGain(endUs, startUs, endUs), 0.001f)
+    }
+
+    @Test
+    fun photoCropRectSanitizesBoundsAndRotation() {
+        assertEquals(true, PhotoCropRect().isDefault)
+        assertEquals(false, PhotoCropRect(left = 0.1f).isDefault)
+        assertEquals(false, PhotoCropRect(rotationDeg = 90).isDefault)
+        assertEquals(false, PhotoCropRect(flipHorizontal = true).isDefault)
+
+        val sanitized = PhotoCropUtils.sanitizeCropRect(
+            PhotoCropRect(left = -0.2f, top = 0.95f, right = 0.01f, bottom = 1.4f, rotationDeg = 450, flipHorizontal = true)
+        )
+        assertEquals(0f, sanitized.left, 0.001f)
+        assertEquals(0.9f, sanitized.top, 0.001f)
+        assertEquals(0.1f, sanitized.right, 0.001f)
+        assertEquals(1.0f, sanitized.bottom, 0.001f)
+        assertEquals(90, sanitized.rotationDeg)
+        assertEquals(true, sanitized.flipHorizontal)
     }
 }

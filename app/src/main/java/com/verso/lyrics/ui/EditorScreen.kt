@@ -20,11 +20,12 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroidSize
 import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateRotation
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -57,7 +58,9 @@ import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCut
+import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.FormatAlignCenter
 import androidx.compose.material.icons.rounded.GraphicEq
@@ -79,19 +82,23 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -112,6 +119,7 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
@@ -120,8 +128,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.verso.lyrics.model.BrushStyle
+import com.verso.lyrics.model.ExportQuality
 import com.verso.lyrics.model.LyricAlignment
 import com.verso.lyrics.model.LyricAnimation
 import com.verso.lyrics.model.LyricEffect
@@ -130,6 +142,9 @@ import com.verso.lyrics.model.LyricLine
 import com.verso.lyrics.model.LyricStyle
 import com.verso.lyrics.model.LyricsState
 import com.verso.lyrics.model.PhotoFilter
+import com.verso.lyrics.model.SceneEffect
+import com.verso.lyrics.model.SongBadgeStyle
+import com.verso.lyrics.model.StoryAspectRatio
 import com.verso.lyrics.model.StoryConfig
 import com.verso.lyrics.model.activeLyricIndex
 import com.verso.lyrics.model.resolveClipLyricBounds
@@ -162,6 +177,7 @@ fun EditorScreen(viewModel: EditorViewModel) {
     val isLoadingTracks by viewModel.isLoadingTracks.collectAsStateWithLifecycle()
     val isPlaying by viewModel.isPlaying.collectAsStateWithLifecycle()
     val currentPositionMs by viewModel.currentPositionMs.collectAsStateWithLifecycle()
+    val rawPhotoBitmap by viewModel.rawPhotoBitmap.collectAsStateWithLifecycle()
     val photoBitmap by viewModel.photoBitmap.collectAsStateWithLifecycle()
     val albumArtBitmap by viewModel.albumArtBitmap.collectAsStateWithLifecycle()
     val paletteColors by viewModel.paletteColors.collectAsStateWithLifecycle()
@@ -197,6 +213,9 @@ fun EditorScreen(viewModel: EditorViewModel) {
     }
     var showTrackPicker by remember { mutableStateOf(false) }
     var showLinePicker by remember { mutableStateOf(false) }
+    var showLyricsEditor by remember { mutableStateOf(false) }
+    var showPhotoCrop by remember { mutableStateOf(false) }
+    var showExportSheet by remember { mutableStateOf(false) }
     var showTopMenu by remember { mutableStateOf(false) }
     var activePanel by remember { mutableStateOf<DockPanel?>(null) }
     var isDraggingLyric by remember { mutableStateOf(false) }
@@ -204,6 +223,24 @@ fun EditorScreen(viewModel: EditorViewModel) {
     var maskZoom by remember { mutableFloatStateOf(1f) }
     var maskPan by remember { mutableStateOf(Offset.Zero) }
     var activeMaskCursor by remember { mutableStateOf<Offset?>(null) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                viewModel.pausePlayback()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val view = LocalView.current
+    val isExporting = exportState is ExportUiState.Exporting
+    DisposableEffect(view, isExporting) {
+        view.keepScreenOn = isExporting
+        onDispose { view.keepScreenOn = false }
+    }
 
     LaunchedEffect(isMaskEditMode) {
         if (!isMaskEditMode) {
@@ -249,6 +286,9 @@ fun EditorScreen(viewModel: EditorViewModel) {
 
     val lyricsLines = remember(lyricsState) {
         (lyricsState as? LyricsState.Available)?.lines.orEmpty()
+    }
+    val effectiveLyricsLines = remember(lyricsState, config.clipStartMs, config.clipDurationMs) {
+        viewModel.resolveEffectiveLyrics(lyricsState, config)
     }
 
     val isTransformed = config.lyricPosX != 0.5f ||
@@ -430,7 +470,7 @@ fun EditorScreen(viewModel: EditorViewModel) {
 
                     Spacer(modifier = Modifier.width(8.dp))
 
-                val exportEnabled = config.track != null
+                val exportEnabled = config.track != null || config.photoUri != null
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(22.dp))
@@ -441,7 +481,7 @@ fun EditorScreen(viewModel: EditorViewModel) {
                                 Brush.horizontalGradient(listOf(VersoSurfaceElevated, VersoSurfaceElevated))
                             }
                         )
-                        .clickable(enabled = exportEnabled) { viewModel.startExport() }
+                        .clickable(enabled = exportEnabled) { showExportSheet = true }
                         .padding(horizontal = 16.dp, vertical = 9.dp)
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -475,9 +515,12 @@ fun EditorScreen(viewModel: EditorViewModel) {
             val currentMaskPan by rememberUpdatedState(maskPan)
             val currentMaskBrushRadius by rememberUpdatedState(maskBrushRadiusNorm)
             val currentSubjectMask by rememberUpdatedState(subjectMaskBitmap)
+            val currentPhotoScale by rememberUpdatedState(config.photoScale)
+            val currentPhotoOffsetX by rememberUpdatedState(config.photoOffsetX)
+            val currentPhotoOffsetY by rememberUpdatedState(config.photoOffsetY)
             Box(
                 modifier = Modifier
-                    .aspectRatio(9f / 16f)
+                    .aspectRatio(config.aspectRatio.ratio)
                     .clip(RoundedCornerShape(24.dp))
                     .background(VersoSurface)
                     .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(24.dp))
@@ -524,11 +567,14 @@ fun EditorScreen(viewModel: EditorViewModel) {
                                             val panVal = currentMaskPan
                                             val u = (pos.x - size.width / 2f - panVal.x) / zoomVal + size.width / 2f
                                             val v = (pos.y - size.height / 2f - panVal.y) / zoomVal + size.height / 2f
-                                            val rect = LyricFrameRenderer.computeCenterCropRect(
-                                                mask.width.toFloat(),
-                                                mask.height.toFloat(),
-                                                size.width,
-                                                size.height
+                                            val rect = LyricFrameRenderer.computePhotoRect(
+                                                srcW = mask.width.toFloat(),
+                                                srcH = mask.height.toFloat(),
+                                                dstW = size.width,
+                                                dstH = size.height,
+                                                photoScale = currentPhotoScale,
+                                                photoOffsetX = currentPhotoOffsetX,
+                                                photoOffsetY = currentPhotoOffsetY
                                             )
                                             val mx = ((u - rect.left) / rect.width()) * mask.width
                                             val my = ((v - rect.top) / rect.height()) * mask.height
@@ -579,16 +625,52 @@ fun EditorScreen(viewModel: EditorViewModel) {
                     }
                     .pointerInput(isDrawingMode, isMaskEditMode) {
                         if (!isDrawingMode && !isMaskEditMode) {
-                            detectTransformGestures { _, pan, zoom, rotation ->
-                                isDraggingLyric = true
-                                val w = size.width.toFloat().coerceAtLeast(1f)
-                                val h = size.height.toFloat().coerceAtLeast(1f)
-                                viewModel.updateLyricTransform(
-                                    dxFrac = pan.x / w,
-                                    dyFrac = pan.y / h,
-                                    scaleFactor = zoom,
-                                    rotationDelta = rotation
-                                )
+                            awaitEachGesture {
+                                var zoom = 1f
+                                var pan = Offset.Zero
+                                var rotation = 0f
+                                var pastTouchSlop = false
+                                val touchSlop = viewConfiguration.touchSlop
+                                awaitFirstDown(requireUnconsumed = false)
+                                try {
+                                    do {
+                                        val event = awaitPointerEvent()
+                                        val canceled = event.changes.any { it.isConsumed }
+                                        if (!canceled) {
+                                            val zoomChange = event.calculateZoom()
+                                            val rotationChange = event.calculateRotation()
+                                            val panChange = event.calculatePan()
+                                            if (!pastTouchSlop) {
+                                                zoom *= zoomChange
+                                                rotation += rotationChange
+                                                pan += panChange
+                                                val centroidSize = event.calculateCentroidSize(useCurrent = false)
+                                                val zoomMotion = kotlin.math.abs(1 - zoom) * centroidSize
+                                                val rotationMotion = kotlin.math.abs(rotation * kotlin.math.PI.toFloat() * centroidSize / 180f)
+                                                val panMotion = pan.getDistance()
+                                                if (zoomMotion > touchSlop || rotationMotion > touchSlop || panMotion > touchSlop) {
+                                                    pastTouchSlop = true
+                                                    isDraggingLyric = true
+                                                }
+                                            }
+                                            if (pastTouchSlop) {
+                                                val w = size.width.toFloat().coerceAtLeast(1f)
+                                                val h = size.height.toFloat().coerceAtLeast(1f)
+                                                if (rotationChange != 0f || zoomChange != 1f || panChange != Offset.Zero) {
+                                                    viewModel.updateLyricTransform(
+                                                        dxFrac = panChange.x / w,
+                                                        dyFrac = panChange.y / h,
+                                                        scaleFactor = zoomChange,
+                                                        rotationDelta = rotationChange
+                                                    )
+                                                }
+                                                event.changes.forEach { it.consume() }
+                                            }
+                                        }
+                                    } while (!canceled && event.changes.any { it.pressed })
+                                } finally {
+                                    isDraggingLyric = false
+                                }
                             }
                         }
                     }
@@ -610,6 +692,12 @@ fun EditorScreen(viewModel: EditorViewModel) {
                     } else {
                         0f
                     }
+                    val currentClipProgress = if (renderConfig.clipDurationMs > 0L) {
+                        ((currentPositionMs - renderConfig.clipStartMs).toFloat() / renderConfig.clipDurationMs.toFloat())
+                            .coerceIn(0f, 1f)
+                    } else {
+                        0f
+                    }
                     drawIntoCanvas { canvas ->
                         LyricFrameRenderer.drawFrame(
                             context = context,
@@ -617,7 +705,7 @@ fun EditorScreen(viewModel: EditorViewModel) {
                             width = size.width.toInt(),
                             height = size.height.toInt(),
                             config = renderConfig,
-                            lines = lyricsLines,
+                            lines = effectiveLyricsLines,
                             positionMs = currentPositionMs,
                             photoBitmap = photoBitmap,
                             albumArtBitmap = albumArtBitmap,
@@ -625,7 +713,8 @@ fun EditorScreen(viewModel: EditorViewModel) {
                             maskOverlayBitmap = subjectMaskBitmap,
                             showMaskOverlay = isMaskEditMode,
                             showCenterGuides = isDraggingLyric && !isDrawingMode && !isMaskEditMode,
-                            beatPulse = currentBeatPulse
+                            beatPulse = currentBeatPulse,
+                            clipProgress = currentClipProgress
                         )
                     }
                 }
@@ -951,7 +1040,8 @@ fun EditorScreen(viewModel: EditorViewModel) {
                                     onAdjustOffset = viewModel::adjustLyricsOffset,
                                     onResetOffset = viewModel::resetLyricsOffset,
                                     onOpenLinePicker = { showLinePicker = true },
-                                    onChangeLyrics = viewModel::openCandidatesPicker
+                                    onChangeLyrics = viewModel::openCandidatesPicker,
+                                    onEditLyrics = { showLyricsEditor = true }
                                 )
                             }
                             DockPanel.ESTILOS -> EstiloYAnimacionControls(
@@ -966,12 +1056,14 @@ fun EditorScreen(viewModel: EditorViewModel) {
                                 onSelectEffect = viewModel::setEffect,
                                 onToggleBehindSubject = viewModel::toggleLyricsBehindSubject,
                                 onToggleBeatPulse = viewModel::toggleBeatPulse,
+                                onToggleVisualizer = viewModel::toggleVisualizer,
                                 onOpenManualMaskEdit = {
                                     activePanel = DockPanel.FOTO
                                     viewModel.ensureMaskReadyForManualEdit()
                                     isMaskEditMode = true
                                 },
-                                onToggleBadge = viewModel::toggleSongBadge
+                                onToggleBadge = viewModel::toggleSongBadge,
+                                onSelectBadgeStyle = viewModel::setSongBadgeStyle
                             )
                             DockPanel.TEXTO -> TextoYColorControls(
                                 config = config,
@@ -1017,7 +1109,15 @@ fun EditorScreen(viewModel: EditorViewModel) {
                                         isMaskEditMode = true
                                     },
                                     onSelectPhotoFilter = viewModel::setPhotoFilter,
-                                    onDimChange = viewModel::setBackgroundDim
+                                    onDimChange = viewModel::setBackgroundDim,
+                                    onBlurChange = viewModel::setBackgroundBlur,
+                                    onSelectSceneEffect = viewModel::setSceneEffect,
+                                    onOpenPhotoCrop = { showPhotoCrop = true },
+                                    onSelectAspectRatio = viewModel::setAspectRatio,
+                                    onTogglePhotoMotion = viewModel::togglePhotoMotion,
+                                    onPhotoScaleChange = viewModel::setPhotoScale,
+                                    onPhotoOffsetChange = viewModel::setPhotoOffset,
+                                    onResetPhotoFraming = viewModel::resetPhotoFraming
                                 )
                             }
                             DockPanel.DIBUJAR -> DibujarControls(
@@ -1115,7 +1215,50 @@ fun EditorScreen(viewModel: EditorViewModel) {
             lyricsOffsetMs = config.lyricsOffsetMs,
             onSelectRange = viewModel::setClipRange,
             onOpenSearchLyrics = viewModel::openCandidatesPicker,
+            onOpenLyricsEditor = { showLyricsEditor = true },
             onDismiss = { showLinePicker = false }
+        )
+    }
+
+    if (showLyricsEditor) {
+        val synced = (lyricsState as? LyricsState.Available)?.synced == true
+        LyricsEditorSheet(
+            lines = lyricsLines,
+            isSynced = synced,
+            clipStartMs = config.clipStartMs,
+            clipDurationMs = config.clipDurationMs,
+            currentPositionMs = currentPositionMs,
+            isPlaying = isPlaying,
+            hasTrack = config.track != null,
+            onTogglePlay = viewModel::togglePlayPause,
+            onSeekTo = viewModel::seekToPosition,
+            onSaveLyrics = viewModel::saveCustomLyrics,
+            onDismiss = { showLyricsEditor = false }
+        )
+    }
+
+    if (showExportSheet) {
+        ExportOptionsSheet(
+            config = config,
+            onSelectQuality = viewModel::setExportQuality,
+            onExportVideo = {
+                showExportSheet = false
+                viewModel.startExport()
+            },
+            onExportSnapshot = {
+                showExportSheet = false
+                viewModel.startSnapshotExport()
+            },
+            onDismiss = { showExportSheet = false }
+        )
+    }
+
+    if (showPhotoCrop && rawPhotoBitmap != null) {
+        PhotoCropDialog(
+            rawBitmap = rawPhotoBitmap!!,
+            initialCrop = config.photoCrop,
+            onApplyCrop = viewModel::applyPhotoCrop,
+            onDismiss = { showPhotoCrop = false }
         )
     }
 
@@ -1132,13 +1275,15 @@ fun EditorScreen(viewModel: EditorViewModel) {
         state = exportState,
         onCancel = viewModel::cancelExport,
         onDismiss = viewModel::dismissExportDialog,
-        onShare = { uri ->
+        onShare = { uri, isImage ->
+            val mime = if (isImage) "image/png" else "video/mp4"
+            val title = if (isImage) "Compartir imagen de Verso" else "Compartir historia de Verso"
             val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "video/mp4"
+                type = mime
                 putExtra(Intent.EXTRA_STREAM, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            context.startActivity(Intent.createChooser(shareIntent, "Compartir historia de Verso"))
+            context.startActivity(Intent.createChooser(shareIntent, title))
         }
     )
 
@@ -1232,7 +1377,8 @@ private fun TramoControls(
     onAdjustOffset: (Int) -> Unit,
     onResetOffset: () -> Unit,
     onOpenLinePicker: () -> Unit,
-    onChangeLyrics: () -> Unit
+    onChangeLyrics: () -> Unit,
+    onEditLyrics: () -> Unit
 ) {
     var showSyncTools by remember { mutableStateOf(false) }
 
@@ -1393,13 +1539,20 @@ private fun TramoControls(
                     color = VersoTextSecondary
                 )
             }
-            TextButton(onClick = onChangeLyrics, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
-                Icon(Icons.Rounded.SwapVert, contentDescription = null, modifier = Modifier.size(15.dp))
-                Spacer(modifier = Modifier.width(4.dp))
-                Text(
-                    text = if (lyricsState is LyricsState.Loading) "Buscando…" else "Cambiar letra",
-                    fontSize = 11.sp
-                )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = onEditLyrics, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                    Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Editar letra", fontSize = 11.sp)
+                }
+                TextButton(onClick = onChangeLyrics, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                    Icon(Icons.Rounded.SwapVert, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = if (lyricsState is LyricsState.Loading) "Buscando…" else "Cambiar letra",
+                        fontSize = 11.sp
+                    )
+                }
             }
         }
 
@@ -1524,8 +1677,10 @@ private fun EstiloYAnimacionControls(
     onSelectEffect: (LyricEffect) -> Unit,
     onToggleBehindSubject: () -> Unit,
     onToggleBeatPulse: () -> Unit,
+    onToggleVisualizer: () -> Unit,
     onOpenManualMaskEdit: () -> Unit,
-    onToggleBadge: () -> Unit
+    onToggleBadge: () -> Unit,
+    onSelectBadgeStyle: (SongBadgeStyle) -> Unit
 ) {
     var subTab by remember { mutableStateOf(0) }
 
@@ -1610,6 +1765,22 @@ private fun EstiloYAnimacionControls(
                     Text("Tarjeta de canción", style = MaterialTheme.typography.bodySmall, color = Color.White)
                     Switch(checked = config.showSongBadge, onCheckedChange = { onToggleBadge() })
                 }
+                if (config.showSongBadge) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        SongBadgeStyle.entries.forEach { badge ->
+                            FilterChip(
+                                selected = config.songBadgeStyle == badge,
+                                onClick = { onSelectBadgeStyle(badge) },
+                                label = { Text(badge.label, fontSize = 11.sp) }
+                            )
+                        }
+                    }
+                }
             }
             else -> {
                 StudioSectionLabel("Efecto de texto")
@@ -1644,6 +1815,17 @@ private fun EstiloYAnimacionControls(
                     loading = isAnalyzingBeat,
                     accentColor = VersoGold,
                     onToggle = onToggleBeatPulse
+                )
+
+                Spacer(modifier = Modifier.height(8.dp))
+                StudioToggleCard(
+                    icon = Icons.Rounded.GraphicEq,
+                    title = "Visualizador de audio",
+                    subtitle = if (hasTrack) "Barras rítmicas en la parte inferior" else "Elige una canción primero",
+                    checked = config.showVisualizer,
+                    enabled = hasTrack,
+                    accentColor = VersoAccent,
+                    onToggle = onToggleVisualizer
                 )
 
                 Spacer(modifier = Modifier.height(8.dp))
@@ -1692,7 +1874,15 @@ private fun FotoYFondoControls(
     onToggleBehindSubject: () -> Unit,
     onOpenManualMaskEdit: () -> Unit,
     onSelectPhotoFilter: (PhotoFilter) -> Unit,
-    onDimChange: (Float) -> Unit
+    onDimChange: (Float) -> Unit,
+    onBlurChange: (Float) -> Unit,
+    onSelectSceneEffect: (SceneEffect) -> Unit,
+    onOpenPhotoCrop: () -> Unit,
+    onSelectAspectRatio: (StoryAspectRatio) -> Unit,
+    onTogglePhotoMotion: () -> Unit,
+    onPhotoScaleChange: (Float) -> Unit,
+    onPhotoOffsetChange: (Float, Float) -> Unit,
+    onResetPhotoFraming: () -> Unit
 ) {
     Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
         Row(
@@ -1711,14 +1901,24 @@ private fun FotoYFondoControls(
             }
             if (hasPhoto) {
                 OutlinedButton(
+                    onClick = onOpenPhotoCrop,
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Rounded.Crop, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text("Recortar", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+                OutlinedButton(
                     onClick = onOpenManualMaskEdit,
                     enabled = !isSegmenting,
                     shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                     modifier = Modifier.weight(1f)
                 ) {
                     Icon(Icons.Rounded.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
+                    Spacer(modifier = Modifier.width(5.dp))
                     Text("Contorno", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
             }
@@ -1740,6 +1940,24 @@ private fun FotoYFondoControls(
             enabled = hasPhoto,
             onToggle = onToggleBehindSubject
         )
+
+        Spacer(modifier = Modifier.height(8.dp))
+        StudioSectionLabel("Formato")
+        Spacer(modifier = Modifier.height(4.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            StoryAspectRatio.entries.forEach { ratio ->
+                FilterChip(
+                    selected = config.aspectRatio == ratio,
+                    onClick = { onSelectAspectRatio(ratio) },
+                    label = { Text(ratio.label, fontSize = 11.sp) }
+                )
+            }
+        }
 
         Spacer(modifier = Modifier.height(8.dp))
         StudioSectionLabel("Filtro de foto")
@@ -1772,6 +1990,106 @@ private fun FotoYFondoControls(
                 valueRange = 0f..0.85f,
                 modifier = Modifier.weight(1f)
             )
+        }
+
+        if (hasPhoto) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                StudioSectionLabel("Desenfoque")
+                Spacer(modifier = Modifier.width(10.dp))
+                Slider(
+                    value = config.backgroundBlur,
+                    onValueChange = onBlurChange,
+                    valueRange = 0f..1f,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(4.dp))
+        StudioSectionLabel("Efecto de escena")
+        Spacer(modifier = Modifier.height(4.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            SceneEffect.entries.forEach { scene ->
+                FilterChip(
+                    selected = config.sceneEffect == scene,
+                    onClick = { onSelectSceneEffect(scene) },
+                    label = { Text(scene.label, fontSize = 11.sp) }
+                )
+            }
+        }
+
+        if (hasPhoto) {
+            Spacer(modifier = Modifier.height(6.dp))
+            StudioToggleCard(
+                icon = Icons.Rounded.MovieCreation,
+                title = "Movimiento suave (Ken Burns)",
+                subtitle = "Zoom cinematográfico progresivo en la foto",
+                checked = config.photoMotionEnabled,
+                accentColor = VersoGold,
+                onToggle = onTogglePhotoMotion
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                StudioSectionLabel("Encuadre de foto")
+                if (config.photoScale > 1.01f || config.photoOffsetX != 0f || config.photoOffsetY != 0f) {
+                    Text(
+                        text = "Restablecer",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = VersoAccent,
+                        modifier = Modifier.clickable(onClick = onResetPhotoFraming)
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Zoom", fontSize = 11.sp, color = VersoTextSecondary, modifier = Modifier.width(46.dp))
+                Slider(
+                    value = config.photoScale,
+                    onValueChange = onPhotoScaleChange,
+                    valueRange = 1.0f..2.2f,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Mover X", fontSize = 11.sp, color = VersoTextSecondary, modifier = Modifier.width(46.dp))
+                Slider(
+                    value = config.photoOffsetX,
+                    onValueChange = { onPhotoOffsetChange(it, config.photoOffsetY) },
+                    valueRange = -1f..1f,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Mover Y", fontSize = 11.sp, color = VersoTextSecondary, modifier = Modifier.width(46.dp))
+                Slider(
+                    value = config.photoOffsetY,
+                    onValueChange = { onPhotoOffsetChange(config.photoOffsetX, it) },
+                    valueRange = -1f..1f,
+                    modifier = Modifier.weight(1f)
+                )
+            }
         }
     }
 }
@@ -2115,12 +2433,103 @@ private fun OffsetChip(text: String, highlight: Boolean = false, onClick: () -> 
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ExportOptionsSheet(
+    config: StoryConfig,
+    onSelectQuality: (ExportQuality) -> Unit,
+    onExportVideo: () -> Unit,
+    onExportSnapshot: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val hasTrack = config.track != null
+    val resLabel = when (config.exportQuality) {
+        ExportQuality.HIGH -> "${config.aspectRatio.widthHigh}×${config.aspectRatio.heightHigh}"
+        ExportQuality.FAST -> "${config.aspectRatio.widthFast}×${config.aspectRatio.heightFast}"
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = VersoSurface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 8.dp)
+        ) {
+            Text(
+                text = "Exportar creación",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = Color.White
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "Formato ${config.aspectRatio.label} ($resLabel)${if (hasTrack) " • ${(config.clipDurationMs / 1000L)}s" else ""}",
+                fontSize = 12.sp,
+                color = VersoTextSecondary
+            )
+
+            Spacer(modifier = Modifier.height(14.dp))
+            StudioSectionLabel("Calidad")
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                ExportQuality.entries.forEach { quality ->
+                    FilterChip(
+                        selected = config.exportQuality == quality,
+                        onClick = { onSelectQuality(quality) },
+                        label = { Text(quality.label, fontSize = 12.sp) }
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+            Button(
+                onClick = onExportVideo,
+                enabled = hasTrack,
+                colors = ButtonDefaults.buttonColors(containerColor = VersoAccent),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+            ) {
+                Icon(Icons.Rounded.MovieCreation, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (hasTrack) "Exportar video (MP4)" else "Elige una canción para exportar video",
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = onExportSnapshot,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 16.dp)
+                    .height(46.dp)
+            ) {
+                Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Guardar fotograma (PNG)", fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
+}
+
 @Composable
 private fun ExportDialogs(
     state: ExportUiState,
     onCancel: () -> Unit,
     onDismiss: () -> Unit,
-    onShare: (android.net.Uri) -> Unit
+    onShare: (android.net.Uri, Boolean) -> Unit
 ) {
     when (state) {
         ExportUiState.Idle -> Unit
@@ -2145,12 +2554,21 @@ private fun ExportDialogs(
             )
         }
         is ExportUiState.Success -> {
+            val isImage = state.result.isImage
             AlertDialog(
                 onDismissRequest = onDismiss,
-                title = { Text("¡Video listo!") },
-                text = { Text("Se guardó en Movies/Verso. Ya puedes compartirlo en Instagram o WhatsApp.") },
+                title = { Text(if (isImage) "¡Imagen lista!" else "¡Video listo!") },
+                text = {
+                    Text(
+                        if (isImage) {
+                            "Se guardó en Pictures/Verso. Ya puedes compartirla."
+                        } else {
+                            "Se guardó en Movies/Verso. Ya puedes compartirlo en Instagram o WhatsApp."
+                        }
+                    )
+                },
                 confirmButton = {
-                    Button(onClick = { onShare(state.result.shareUri) }) {
+                    Button(onClick = { onShare(state.result.shareUri, isImage) }) {
                         Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("Compartir")

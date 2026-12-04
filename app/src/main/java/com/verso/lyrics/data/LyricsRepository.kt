@@ -90,6 +90,22 @@ class LyricsRepository(
         return found
     }
 
+    fun saveCustomLyrics(
+        track: LocalTrack,
+        lines: List<LyricLine>,
+        synced: Boolean
+    ): LyricsFetchResult.Found {
+        val key = cacheKey(track)
+        val sourceLabel = if (synced) "Letra editada (LRC)" else "Letra manual"
+        val found = LyricsFetchResult.Found(
+            lines = lines,
+            synced = synced,
+            source = sourceLabel
+        )
+        cacheAndSave(key, found)
+        return found
+    }
+
     fun getTrackOffset(track: LocalTrack): Int = store.getTrackOffset(legacyCacheKey(track))
 
     fun setTrackOffset(track: LocalTrack, offsetMs: Int) {

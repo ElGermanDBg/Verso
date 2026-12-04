@@ -224,3 +224,54 @@ object LrcParser {
         return result.sortedBy { it.timeMs }
     }
 }
+
+/**
+ * Distribuye uniformemente líneas de letra sin marcas de tiempo dentro del tramo `[startMs, startMs + durationMs)`.
+ */
+fun distributeUnsyncedLyrics(
+    lines: List<LyricLine>,
+    startMs: Long,
+    durationMs: Long
+): List<LyricLine> {
+    if (lines.isEmpty()) return emptyList()
+    if (lines.size == 1) return listOf(lines[0].copy(timeMs = startMs.coerceAtLeast(0L)))
+    val safeStart = startMs.coerceAtLeast(0L)
+    val stepMs = (durationMs.coerceAtLeast(1_000L)) / lines.size.toLong()
+    return lines.mapIndexed { idx, line ->
+        line.copy(timeMs = safeStart + idx * stepMs)
+    }
+}
+
+/** Formatea una lista de versos como LRC (`[mm:ss.xx] texto`) o texto plano si no está sincronizada. */
+fun formatLyricsAsLrc(lines: List<LyricLine>, synced: Boolean): String {
+    if (lines.isEmpty()) return ""
+    if (!synced) return lines.joinToString("\n") { it.text }
+    return lines.joinToString("\n") { line ->
+        val safeMs = line.timeMs.coerceAtLeast(0L)
+        val minutes = safeMs / 60_000L
+        val seconds = (safeMs % 60_000L) / 1_000L
+        val centis = (safeMs % 1_000L) / 10L
+        "[%02d:%02d.%02d] %s".format(java.util.Locale.US, minutes, seconds, centis, line.text)
+    }
+}
+
+/**
+ * Parsea la entrada manual del usuario: si contiene etiquetas LRC válidas las usa como sincronizada;
+ * en caso contrario la divide en versos de texto plano.
+ */
+fun parseManualLyricsInput(
+    rawText: String,
+    @Suppress("UNUSED_PARAMETER") clipStartMs: Long = 0L,
+    @Suppress("UNUSED_PARAMETER") clipDurationMs: Long = 15_000L
+): Pair<List<LyricLine>, Boolean> {
+    val parsedLrc = LrcParser.parse(rawText)
+    if (parsedLrc.isNotEmpty()) {
+        return parsedLrc to true
+    }
+    val plain = rawText.lineSequence()
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .map { LyricLine(0L, it) }
+        .toList()
+    return plain to false
+}
