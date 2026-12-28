@@ -16,6 +16,9 @@ class AppUpdateManagerTest {
         assertTrue(AppUpdateManager.isNewerVersion("v2.0.0", "v1.9.9"))
         assertFalse(AppUpdateManager.isNewerVersion("1.0.0", "1.0.0"))
         assertFalse(AppUpdateManager.isNewerVersion("0.9.9", "1.0.0"))
+        assertFalse(AppUpdateManager.isNewerVersion("v2.2.0-beta.1", "2.2.0"))
+        assertTrue(AppUpdateManager.isNewerVersion("v2.2.0-beta.2", "2.2.0-beta.1"))
+        assertTrue(AppUpdateManager.isNewerVersion("v2.2.0", "2.2.0-beta.2"))
     }
 
     @Test

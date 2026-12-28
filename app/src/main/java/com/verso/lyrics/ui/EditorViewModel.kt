@@ -43,11 +43,14 @@ import com.verso.lyrics.model.SongBadgeStyle
 import com.verso.lyrics.model.StoryAspectRatio
 import com.verso.lyrics.model.StoryConfig
 import com.verso.lyrics.model.distributeUnsyncedLyrics
+import com.verso.lyrics.render.MotionPhotoExtractor
+import com.verso.lyrics.render.MotionPhotoFrames
 import com.verso.lyrics.render.PhotoCropUtils
 import com.verso.lyrics.render.SubjectSegmenter
 import com.verso.lyrics.update.AppUpdateManager
 import com.verso.lyrics.update.GithubReleaseInfo
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -188,10 +191,24 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private val _isAnalyzingBeat = MutableStateFlow(false)
     val isAnalyzingBeat: StateFlow<Boolean> = _isAnalyzingBeat.asStateFlow()
 
+    private val _isMotionPhoto = MutableStateFlow(false)
+    val isMotionPhoto: StateFlow<Boolean> = _isMotionPhoto.asStateFlow()
+
+    private val _isLoadingMotionPhoto = MutableStateFlow(false)
+    val isLoadingMotionPhoto: StateFlow<Boolean> = _isLoadingMotionPhoto.asStateFlow()
+
+    private val _motionPhotoFrames = MutableStateFlow<MotionPhotoFrames?>(null)
+    val motionPhotoFrames: StateFlow<MotionPhotoFrames?> = _motionPhotoFrames.asStateFlow()
+
     private var exportJob: Job? = null
     private var updateJob: Job? = null
     private var segmentJob: Job? = null
     private var beatJob: Job? = null
+    private var photoJob: Job? = null
+    private var lyricsJob: Job? = null
+    private var albumArtJob: Job? = null
+    private var candidatesJob: Job? = null
+    private var motionCropJob: Job? = null
 
     init {
         checkForUpdates(silent = true)
@@ -207,7 +224,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 if (cfg.track != null) {
                     val pos = player.currentPosition
                     val clipEnd = (cfg.clipStartMs + cfg.clipDurationMs).coerceAtMost(cfg.track.durationMs)
-                    if (_isPlaying.value && clipEnd > cfg.clipStartMs && pos >= clipEnd) {
+                    if (_isPlaying.value && clipEnd > cfg.clipStartMs && (pos >= clipEnd || pos < cfg.clipStartMs - 250L)) {
                         player.seekTo(cfg.clipStartMs)
                         _currentPositionMs.value = cfg.clipStartMs
                     } else {
@@ -228,6 +245,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectPhoto(uri: Uri) {
+        photoJob?.cancel()
+        motionCropJob?.cancel()
+        segmentJob?.cancel()
+        _isSegmentingSubject.value = false
         _config.update {
             it.copy(
                 photoUri = uri,
@@ -237,7 +258,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 photoCrop = PhotoCropRect()
             )
         }
-        viewModelScope.launch {
+        _isMotionPhoto.value = false
+        _isLoadingMotionPhoto.value = true
+        _motionPhotoFrames.value = null
+        photoJob = viewModelScope.launch {
             val bmp = withContext(Dispatchers.IO) { decodeBitmap(uri, 1080, 1920) }
             _rawPhotoBitmap.value = bmp
             _photoBitmap.value = bmp
@@ -270,7 +294,28 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 _foregroundBitmap.value = null
                 _subjectMaskBitmap.value = null
             }
+
+            // Detectar y extraer video embebido si es una foto en movimiento
+            val motionFile = MotionPhotoExtractor.extractMotionVideo(appContext, uri)
+            val decodedMotion = if (motionFile != null) {
+                MotionPhotoExtractor.decodeMotionFrames(motionFile)
+            } else {
+                null
+            }
+            _isLoadingMotionPhoto.value = false
+            if (decodedMotion != null) {
+                _motionPhotoFrames.value = decodedMotion
+                _isMotionPhoto.value = true
+            } else {
+                motionFile?.delete()
+                _motionPhotoFrames.value = null
+                _isMotionPhoto.value = false
+            }
         }
+    }
+
+    fun toggleMotionPhoto() {
+        _config.update { it.copy(motionPhotoEnabled = !it.motionPhotoEnabled) }
     }
 
     fun toggleLyricsBehindSubject() {
@@ -443,7 +488,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         player.seekTo(0L)
         player.play()
 
-        viewModelScope.launch {
+        albumArtJob?.cancel()
+        albumArtJob = viewModelScope.launch {
             _albumArtBitmap.value = withContext(Dispatchers.IO) { decodeBitmap(track.albumArtUri, 256, 256) }
         }
         fetchLyricsForTrack(track, forceOnline = false)
@@ -453,7 +499,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun fetchLyricsForTrack(track: LocalTrack, forceOnline: Boolean = false) {
-        viewModelScope.launch {
+        lyricsJob?.cancel()
+        lyricsJob = viewModelScope.launch {
             _lyricsState.value = LyricsState.Loading
             when (val res = lyricsRepo.fetch(track, allowOnline = true, forceOnline = forceOnline)) {
                 is LyricsFetchResult.Found -> {
@@ -800,7 +847,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 photoOffsetY = 0f
             )
         }
-        viewModelScope.launch {
+        motionCropJob?.cancel()
+        val existingVideoFile = _motionPhotoFrames.value?.videoFile
+        motionCropJob = viewModelScope.launch {
             val cropped = withContext(Dispatchers.Default) {
                 PhotoCropUtils.applyCrop(raw, sanitized)
             }
@@ -812,6 +861,15 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             _segmentationError.value = null
             if (_config.value.lyricsBehindSubject) {
                 runSegmentation(cropped)
+            }
+            if (existingVideoFile != null && existingVideoFile.exists()) {
+                _isLoadingMotionPhoto.value = true
+                val recropped = MotionPhotoExtractor.decodeMotionFrames(existingVideoFile, photoCrop = sanitized)
+                _isLoadingMotionPhoto.value = false
+                if (recropped != null) {
+                    _motionPhotoFrames.value = recropped
+                    _isMotionPhoto.value = true
+                }
             }
         }
     }
@@ -868,11 +926,15 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun openCandidatesPicker() {
         val track = _config.value.track ?: return
         _candidatesState.value = CandidatesUiState.Loading
-        viewModelScope.launch {
+        candidatesJob?.cancel()
+        candidatesJob = viewModelScope.launch {
             val result = lyricsRepo.searchTopCandidates(track)
             _candidatesState.value = result.fold(
                 onSuccess = { CandidatesUiState.Ready(it) },
-                onFailure = { CandidatesUiState.Ready(emptyList(), hasError = true) }
+                onFailure = { err ->
+                    if (err is CancellationException) throw err
+                    CandidatesUiState.Ready(emptyList(), hasError = true)
+                }
             )
         }
     }
@@ -880,11 +942,15 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun searchCandidatesCustom(title: String, artist: String) {
         val track = _config.value.track ?: return
         _candidatesState.value = CandidatesUiState.Loading
-        viewModelScope.launch {
+        candidatesJob?.cancel()
+        candidatesJob = viewModelScope.launch {
             val result = lyricsRepo.searchCandidatesByQuery(title, artist, track.durationMs)
             _candidatesState.value = result.fold(
                 onSuccess = { CandidatesUiState.Ready(it) },
-                onFailure = { CandidatesUiState.Ready(emptyList(), hasError = true) }
+                onFailure = { err ->
+                    if (err is CancellationException) throw err
+                    CandidatesUiState.Ready(emptyList(), hasError = true)
+                }
             )
         }
     }
@@ -912,12 +978,19 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         exportJob = viewModelScope.launch {
             _exportState.value = ExportUiState.Exporting(0f)
             runCatching {
-                videoExporter.exportStory(cfg, lines, _foregroundBitmap.value, _beatEnvelope.value) { p ->
+                videoExporter.exportStory(
+                    config = cfg,
+                    lines = lines,
+                    foregroundBitmap = _foregroundBitmap.value,
+                    beatEnvelope = _beatEnvelope.value,
+                    motionFrames = _motionPhotoFrames.value
+                ) { p ->
                     _exportState.value = ExportUiState.Exporting(p)
                 }
             }.onSuccess { result ->
                 _exportState.value = ExportUiState.Success(result)
             }.onFailure { err ->
+                if (err is CancellationException) throw err
                 _exportState.value = ExportUiState.Error(err.message ?: "Error al exportar el video")
             }
         }
@@ -936,10 +1009,18 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         exportJob = viewModelScope.launch {
             _exportState.value = ExportUiState.Exporting(0.5f)
             runCatching {
-                videoExporter.exportSnapshot(cfg, lines, posMs, _foregroundBitmap.value, _beatEnvelope.value)
+                videoExporter.exportSnapshot(
+                    config = cfg,
+                    lines = lines,
+                    positionMs = posMs,
+                    foregroundBitmap = _foregroundBitmap.value,
+                    beatEnvelope = _beatEnvelope.value,
+                    motionFrames = _motionPhotoFrames.value
+                )
             }.onSuccess { result ->
                 _exportState.value = ExportUiState.Success(result)
             }.onFailure { err ->
+                if (err is CancellationException) throw err
                 _exportState.value = ExportUiState.Error(err.message ?: "Error al guardar la imagen")
             }
         }
@@ -988,6 +1069,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             }.onSuccess { apkFile ->
                 _updateState.value = UpdateUiState.ReadyToInstall(release, apkFile)
             }.onFailure { err ->
+                if (err is CancellationException) throw err
                 _updateState.value = UpdateUiState.Error(
                     err.message ?: "Error al descargar la actualización."
                 )
@@ -1025,6 +1107,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         super.onCleared()
         clearMaskUndoHistory()
+        _motionPhotoFrames.value?.recycle()
+        _motionPhotoFrames.value = null
         player.release()
     }
 }

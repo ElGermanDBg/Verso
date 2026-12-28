@@ -132,7 +132,7 @@ object AppUpdateManager {
             apkDownloadUrl = apkUrl,
             apkFileName = apkName,
             apkSizeBytes = selectedSize,
-            isNewer = isNewerVersion(cleanedRemote, currentVersion)
+            isNewer = isNewerVersion(tagName, currentVersion)
         )
     }.getOrNull()
 

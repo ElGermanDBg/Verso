@@ -91,11 +91,12 @@ object LyricFrameRenderer {
         showMaskOverlay: Boolean = false,
         showCenterGuides: Boolean = false,
         beatPulse: Float = 0f,
-        clipProgress: Float = 0f
+        clipProgress: Float = 0f,
+        showEmptyHint: Boolean = true
     ) {
         if (width <= 0 || height <= 0) return
 
-        val motionZoom = if (config.photoMotionEnabled) {
+        val motionZoom = if (!showMaskOverlay && config.photoMotionEnabled) {
             1f + 0.08f * clipProgress.coerceIn(0f, 1f) +
                 (if (config.beatPulseEnabled) beatPulse.coerceIn(0f, 1f) * 0.025f else 0f)
         } else {
@@ -129,7 +130,9 @@ object LyricFrameRenderer {
         val typeface = resolveTypeface(context, config.font)
 
         if (lines.isEmpty()) {
-            drawEmptyHint(context, canvas, width, height, config)
+            if (showEmptyHint) {
+                drawEmptyHint(context, canvas, width, height, config)
+            }
         } else {
             drawLyricsLayer(
                 canvas = canvas,
@@ -2062,7 +2065,7 @@ object LyricFrameRenderer {
             shadowColor = Color.argb(170, 0, 0, 0)
         )
         val maxW = (width * 0.78f).toInt().coerceAtLeast(100)
-        val layout = buildLayout("Sin letra sincronizada\nToca Tramo → Cambiar letra", paint, maxW, Layout.Alignment.ALIGN_CENTER)
+        val layout = buildLayout("Sin letra sincronizada\nToca Música → Cambiar letra", paint, maxW, Layout.Alignment.ALIGN_CENTER)
         canvas.save()
         canvas.translate((width - maxW) / 2f, height * config.lyricPosY - layout.height / 2f)
         layout.draw(canvas)

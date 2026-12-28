@@ -1,6 +1,7 @@
 package com.verso.lyrics.ui
 
 import android.graphics.Bitmap
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -33,6 +34,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -53,8 +55,6 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.verso.lyrics.model.PhotoCropRect
 import com.verso.lyrics.model.StoryAspectRatio
 import com.verso.lyrics.render.PhotoCropUtils
@@ -129,17 +129,26 @@ fun PhotoCropDialog(
         bottom = (safeCy + halfH).coerceIn(0f, 1f)
     }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+    LaunchedEffect(rotationDeg) {
+        if (aspectOption != CropAspectOption.FREE) {
+            applyAspectConstraint(aspectOption.ratio)
+        }
+    }
+
+    BackHandler(onBack = onDismiss)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(VersoBg)
+            .pointerInput(Unit) {}
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(VersoBg)
                 .statusBarsPadding()
                 .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .padding(horizontal = 16.dp, vertical = 12.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),

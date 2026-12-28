@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -58,6 +59,22 @@ import com.verso.lyrics.ui.theme.VersoSurface
 import com.verso.lyrics.ui.theme.VersoSurfaceElevated
 import com.verso.lyrics.ui.theme.VersoTextSecondary
 
+internal fun finalizeTapSyncedLyrics(lines: List<LyricLine>, taggedCount: Int): List<LyricLine> {
+    if (lines.isEmpty()) return emptyList()
+    val safeTaggedCount = taggedCount.coerceIn(0, lines.size)
+    if (safeTaggedCount == 0) return lines
+    val lastTaggedTime = lines.take(safeTaggedCount).maxOfOrNull { it.timeMs.coerceAtLeast(0L) } ?: 0L
+    val normalized = lines.mapIndexed { idx, line ->
+        if (idx < safeTaggedCount) {
+            line
+        } else {
+            val stepOffset = (idx - safeTaggedCount + 1).toLong() * 2_000L
+            line.copy(timeMs = lastTaggedTime + stepOffset)
+        }
+    }
+    return normalized.sortedBy { it.timeMs }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LyricsEditorSheet(
@@ -97,6 +114,7 @@ fun LyricsEditorSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .fillMaxHeight(0.88f)
+                .imePadding()
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp)
         ) {
@@ -111,7 +129,13 @@ fun LyricsEditorSheet(
             StudioSegmentedBar(
                 options = listOf("Editar texto", "Sincronizar (Tap)"),
                 selectedIndex = subTab,
-                onSelect = { subTab = it }
+                onSelect = { nextTab ->
+                    if (subTab == 1 && nextTab == 0 && tapCursor > 0) {
+                        val finalized = finalizeTapSyncedLyrics(tapLines.toList(), tapCursor)
+                        rawText = formatLyricsAsLrc(finalized, synced = true)
+                    }
+                    subTab = nextTab
+                }
             )
             Spacer(modifier = Modifier.height(12.dp))
 
@@ -308,8 +332,8 @@ fun LyricsEditorSheet(
                     Spacer(modifier = Modifier.height(10.dp))
                     Button(
                         onClick = {
-                            val sorted = tapLines.toList().sortedBy { it.timeMs }
-                            onSaveLyrics(sorted, true)
+                            val finalized = finalizeTapSyncedLyrics(tapLines.toList(), tapCursor)
+                            onSaveLyrics(finalized, true)
                             onDismiss()
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = VersoGold, contentColor = Color.Black),

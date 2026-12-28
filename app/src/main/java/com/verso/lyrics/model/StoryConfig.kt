@@ -181,5 +181,6 @@ data class StoryConfig(
     val photoOffsetY: Float = 0f,
     val sceneEffect: SceneEffect = SceneEffect.NONE,
     val backgroundBlur: Float = 0f,
-    val photoCrop: PhotoCropRect = PhotoCropRect()
+    val photoCrop: PhotoCropRect = PhotoCropRect(),
+    val motionPhotoEnabled: Boolean = true
 )

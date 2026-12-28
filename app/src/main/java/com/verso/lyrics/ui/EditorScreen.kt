@@ -199,6 +199,9 @@ fun EditorScreen(viewModel: EditorViewModel) {
     val maskSmartBrush by viewModel.maskSmartBrush.collectAsStateWithLifecycle()
     val canUndoMask by viewModel.canUndoMask.collectAsStateWithLifecycle()
     val lrcFolderName by viewModel.lrcFolderName.collectAsStateWithLifecycle()
+    val isMotionPhoto by viewModel.isMotionPhoto.collectAsStateWithLifecycle()
+    val isLoadingMotionPhoto by viewModel.isLoadingMotionPhoto.collectAsStateWithLifecycle()
+    val motionPhotoFrames by viewModel.motionPhotoFrames.collectAsStateWithLifecycle()
 
     val audioPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         Manifest.permission.READ_MEDIA_AUDIO
@@ -223,16 +226,38 @@ fun EditorScreen(viewModel: EditorViewModel) {
     var maskZoom by remember { mutableFloatStateOf(1f) }
     var maskPan by remember { mutableStateOf(Offset.Zero) }
     var activeMaskCursor by remember { mutableStateOf<Offset?>(null) }
+    var motionClockMs by remember { mutableStateOf(0L) }
 
     val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, audioPermission) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
                 viewModel.pausePlayback()
+            } else if (event == Lifecycle.Event.ON_RESUME) {
+                val grantedNow = ContextCompat.checkSelfPermission(
+                    context,
+                    audioPermission
+                ) == PackageManager.PERMISSION_GRANTED
+                if (grantedNow && !hasAudioPermission) {
+                    hasAudioPermission = true
+                    if (tracks.isEmpty()) viewModel.loadDeviceTracks()
+                } else {
+                    hasAudioPermission = grantedNow
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(isMotionPhoto, config.motionPhotoEnabled, isPlaying, isMaskEditMode) {
+        if (isMotionPhoto && config.motionPhotoEnabled && !isPlaying && !isMaskEditMode) {
+            val startTime = System.currentTimeMillis()
+            while (true) {
+                motionClockMs = System.currentTimeMillis() - startTime
+                kotlinx.coroutines.delay(50L)
+            }
+        }
     }
 
     val view = LocalView.current
@@ -576,9 +601,10 @@ fun EditorScreen(viewModel: EditorViewModel) {
                                                 photoOffsetX = currentPhotoOffsetX,
                                                 photoOffsetY = currentPhotoOffsetY
                                             )
-                                            val mx = ((u - rect.left) / rect.width()) * mask.width
-                                            val my = ((v - rect.top) / rect.height()) * mask.height
-                                            val radiusMaskPx = (currentMaskBrushRadius * mask.width) / zoomVal
+                                            val mx = ((u - rect.left) / rect.width().coerceAtLeast(1f)) * mask.width
+                                            val my = ((v - rect.top) / rect.height().coerceAtLeast(1f)) * mask.height
+                                            val radiusMaskPx = (currentMaskBrushRadius * size.width / zoomVal) *
+                                                (mask.width.toFloat() / rect.width().coerceAtLeast(1f))
                                             if (!didPaint) {
                                                 viewModel.pushMaskUndoSnapshot()
                                                 didPaint = true
@@ -698,6 +724,16 @@ fun EditorScreen(viewModel: EditorViewModel) {
                     } else {
                         0f
                     }
+                    val activePhoto = if (isMotionPhoto && renderConfig.motionPhotoEnabled && !isMaskEditMode) {
+                        val elapsed = if (isPlaying) {
+                            (currentPositionMs - renderConfig.clipStartMs).coerceAtLeast(0L)
+                        } else {
+                            motionClockMs
+                        }
+                        motionPhotoFrames?.frameAt(elapsed) ?: photoBitmap
+                    } else {
+                        photoBitmap
+                    }
                     drawIntoCanvas { canvas ->
                         LyricFrameRenderer.drawFrame(
                             context = context,
@@ -707,7 +743,7 @@ fun EditorScreen(viewModel: EditorViewModel) {
                             config = renderConfig,
                             lines = effectiveLyricsLines,
                             positionMs = currentPositionMs,
-                            photoBitmap = photoBitmap,
+                            photoBitmap = activePhoto,
                             albumArtBitmap = albumArtBitmap,
                             foregroundBitmap = if (currentMaskVer >= 0) foregroundBitmap else null,
                             maskOverlayBitmap = subjectMaskBitmap,
@@ -1098,6 +1134,9 @@ fun EditorScreen(viewModel: EditorViewModel) {
                                     hasPhoto = photoBitmap != null,
                                     isSegmenting = isSegmentingSubject,
                                     segmentationError = segmentationError,
+                                    isMotionPhoto = isMotionPhoto,
+                                    isLoadingMotionPhoto = isLoadingMotionPhoto,
+                                    onToggleMotionPhoto = viewModel::toggleMotionPhoto,
                                     onPickPhoto = {
                                         photoPickerLauncher.launch(
                                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
@@ -1191,6 +1230,15 @@ fun EditorScreen(viewModel: EditorViewModel) {
             }
         }
         }
+
+        if (showPhotoCrop && rawPhotoBitmap != null) {
+            PhotoCropDialog(
+                rawBitmap = rawPhotoBitmap!!,
+                initialCrop = config.photoCrop,
+                onApplyCrop = viewModel::applyPhotoCrop,
+                onDismiss = { showPhotoCrop = false }
+            )
+        }
     }
 
     if (showTrackPicker) {
@@ -1250,15 +1298,6 @@ fun EditorScreen(viewModel: EditorViewModel) {
                 viewModel.startSnapshotExport()
             },
             onDismiss = { showExportSheet = false }
-        )
-    }
-
-    if (showPhotoCrop && rawPhotoBitmap != null) {
-        PhotoCropDialog(
-            rawBitmap = rawPhotoBitmap!!,
-            initialCrop = config.photoCrop,
-            onApplyCrop = viewModel::applyPhotoCrop,
-            onDismiss = { showPhotoCrop = false }
         )
     }
 
@@ -1870,6 +1909,9 @@ private fun FotoYFondoControls(
     hasPhoto: Boolean,
     isSegmenting: Boolean,
     segmentationError: String?,
+    isMotionPhoto: Boolean,
+    isLoadingMotionPhoto: Boolean,
+    onToggleMotionPhoto: () -> Unit,
     onPickPhoto: () -> Unit,
     onToggleBehindSubject: () -> Unit,
     onOpenManualMaskEdit: () -> Unit,
@@ -1940,6 +1982,24 @@ private fun FotoYFondoControls(
             enabled = hasPhoto,
             onToggle = onToggleBehindSubject
         )
+
+        if (isMotionPhoto || isLoadingMotionPhoto) {
+            Spacer(modifier = Modifier.height(8.dp))
+            StudioToggleCard(
+                icon = Icons.Rounded.MovieCreation,
+                title = "Foto en movimiento",
+                subtitle = when {
+                    isLoadingMotionPhoto -> "Analizando movimiento…"
+                    config.motionPhotoEnabled -> "Reproducción animada activa"
+                    else -> "Mostrando imagen fija"
+                },
+                checked = config.motionPhotoEnabled,
+                loading = isLoadingMotionPhoto,
+                enabled = isMotionPhoto && !isLoadingMotionPhoto,
+                accentColor = VersoGold,
+                onToggle = onToggleMotionPhoto
+            )
+        }
 
         Spacer(modifier = Modifier.height(8.dp))
         StudioSectionLabel("Formato")
@@ -2366,6 +2426,7 @@ private fun HueColorBar(
     selectedColor: Int,
     onColorSelected: (Int) -> Unit
 ) {
+    val latestOnColorSelected by rememberUpdatedState(onColorSelected)
     val hueColors = remember {
         listOf(
             Color(0xFFFF0000),
@@ -2394,7 +2455,7 @@ private fun HueColorBar(
                 detectTapGestures { offset ->
                     val frac = (offset.x / size.width.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
                     val argb = android.graphics.Color.HSVToColor(floatArrayOf(frac * 360f, 0.85f, 1f))
-                    onColorSelected(argb)
+                    latestOnColorSelected(argb)
                 }
             }
             .pointerInput(Unit) {
@@ -2402,7 +2463,7 @@ private fun HueColorBar(
                     change.consume()
                     val frac = (change.position.x / size.width.toFloat().coerceAtLeast(1f)).coerceIn(0f, 1f)
                     val argb = android.graphics.Color.HSVToColor(floatArrayOf(frac * 360f, 0.85f, 1f))
-                    onColorSelected(argb)
+                    latestOnColorSelected(argb)
                 }
             }
     ) {
@@ -2559,11 +2620,13 @@ private fun ExportDialogs(
                 onDismissRequest = onDismiss,
                 title = { Text(if (isImage) "¡Imagen lista!" else "¡Video listo!") },
                 text = {
+                    val savedToGallery = state.result.galleryUri != null
                     Text(
-                        if (isImage) {
-                            "Se guardó en Pictures/Verso. Ya puedes compartirla."
-                        } else {
-                            "Se guardó en Movies/Verso. Ya puedes compartirlo en Instagram o WhatsApp."
+                        when {
+                            isImage && savedToGallery -> "Se guardó en Pictures/Verso. Ya puedes compartirla."
+                            !isImage && savedToGallery -> "Se guardó en Movies/Verso. Ya puedes compartirlo en Instagram o WhatsApp."
+                            isImage -> "La imagen está lista para compartir, aunque no se pudo guardar copia en la galería."
+                            else -> "El video está listo para compartir, aunque no se pudo guardar copia en la galería."
                         }
                     )
                 },

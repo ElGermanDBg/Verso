@@ -22,9 +22,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
@@ -46,9 +50,13 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.verso.lyrics.model.LyricLine
@@ -187,6 +195,26 @@ private fun Modifier.fillMaxSizeCompat(): Modifier = this
     .fillMaxWidth()
     .fillMaxHeight()
 
+/**
+ * Bloquea la propagación de scroll vertical residual hacia el gesto de cierre de `ModalBottomSheet`
+ * para que las listas internas puedan subir y bajar libremente sin colapsar el menú.
+ */
+@Composable
+internal fun rememberBlockSheetScrollConnection(): NestedScrollConnection = remember {
+    object : NestedScrollConnection {
+        override fun onPostScroll(
+            consumed: Offset,
+            available: Offset,
+            source: NestedScrollSource
+        ): Offset = Offset(0f, available.y)
+
+        override suspend fun onPostFling(
+            consumed: Velocity,
+            available: Velocity
+        ): Velocity = Velocity(0f, available.y)
+    }
+}
+
 private enum class LyricPickTarget { START, END }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -209,10 +237,10 @@ fun LyricLinePickerSheet(
     val initialBounds = remember(lines, clipStartMs, clipDurationMs, lyricsOffsetMs) {
         resolveClipLyricBounds(lines, clipStartMs, clipDurationMs, lyricsOffsetMs)
     }
-    var selectedStartIdx by remember(lines.size) {
+    var selectedStartIdx by remember(lines) {
         mutableIntStateOf(initialBounds?.startIndex ?: 0)
     }
-    var selectedEndIdx by remember(lines.size) {
+    var selectedEndIdx by remember(lines) {
         mutableIntStateOf(initialBounds?.endIndex ?: 0)
     }
     var pickTarget by remember { mutableStateOf(LyricPickTarget.START) }
@@ -245,13 +273,26 @@ fun LyricLinePickerSheet(
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp)
         ) {
-            Text(
-                text = "Elige el tramo con la letra",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                color = Color.White
-            )
-            Spacer(modifier = Modifier.height(4.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Elige el tramo con la letra",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(onClick = onDismiss) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Cerrar",
+                        tint = VersoTextSecondary
+                    )
+                }
+            }
             Text(
                 text = if (pickTarget == LyricPickTarget.START) {
                     "1. Toca la primera letra donde empieza el video"
@@ -330,9 +371,12 @@ fun LyricLinePickerSheet(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
+                val blockSheetScroll = rememberBlockSheetScrollConnection()
                 LazyColumn(
                     state = listState,
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .nestedScroll(blockSheetScroll),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     itemsIndexed(lines, key = { idx, line -> "${line.timeMs}_$idx" }) { idx, line ->

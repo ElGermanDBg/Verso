@@ -26,6 +26,7 @@ import com.verso.lyrics.model.MIN_CLIP_DURATION_MS
 import com.verso.lyrics.model.StoryAspectRatio
 import com.verso.lyrics.model.StoryConfig
 import com.verso.lyrics.render.LyricFrameRenderer
+import com.verso.lyrics.render.MotionPhotoFrames
 import com.verso.lyrics.render.PhotoCropUtils
 import com.verso.lyrics.render.SubjectSegmenter
 import java.io.File
@@ -54,6 +55,7 @@ class VideoExporter(private val context: Context) {
         lines: List<LyricLine>,
         foregroundBitmap: Bitmap? = null,
         beatEnvelope: BeatEnvelope? = null,
+        motionFrames: MotionPhotoFrames? = null,
         onProgress: (Float) -> Unit
     ): ExportResult = withContext(Dispatchers.Default) {
         val track = config.track ?: error("Selecciona una canción primero")
@@ -104,7 +106,6 @@ class VideoExporter(private val context: Context) {
             val videoTrackHolder = IntArray(1) { -1 }
             val audioTrackHolder = IntArray(1) { -1 }
 
-            // 1) Codificar todos los frames de video (0% .. 65%)
             val totalFrames = ((clipDurationMs / 1000.0) * FPS).toInt().coerceAtLeast(1)
             val frameDurationUs = 1_000_000L / FPS
             val videoBufferInfo = MediaCodec.BufferInfo()
@@ -129,6 +130,23 @@ class VideoExporter(private val context: Context) {
                     }
                     pendingAudioSamples.clear()
                 }
+            }
+
+            // 1) Transcodificar tramo de audio a AAC PRIMERO (0% .. 30%) para evitar
+            // acumular ~120 MB de frames H.264 en RAM esperando la pista de audio.
+            if (audioSession != null) {
+                transcodeAudioToMuxer(
+                    session = audioSession,
+                    clipStartMs = clipStartMs,
+                    clipDurationMs = clipDurationMs,
+                    muxer = activeMuxer,
+                    audioTrackHolder = audioTrackHolder,
+                    isMuxerStarted = { muxerStarted },
+                    onFormatReady = { tryStartMuxerAndFlushPending() },
+                    onPendingSample = { bytes, info -> pendingAudioSamples.add(bytes to info) },
+                    onProgress = { p -> onProgress(p * 0.30f) },
+                    checkActive = { ensureActive() }
+                )
             }
 
             fun drainVideoBuffered(endOfStream: Boolean) {
@@ -173,11 +191,17 @@ class VideoExporter(private val context: Context) {
                 }
             }
 
+            // 2) Codificar todos los frames de video (30% .. 95%)
             try {
                 for (frameIdx in 0 until totalFrames) {
                     ensureActive()
                     val relMs = (frameIdx * 1000L) / FPS
                     val trackPosMs = clipStartMs + relMs
+                    val framePhoto = if (config.motionPhotoEnabled && motionFrames != null) {
+                        motionFrames.frameAt(relMs) ?: photoBitmap
+                    } else {
+                        photoBitmap
+                    }
 
                     val canvas = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                         inputSurface.lockHardwareCanvas()
@@ -195,23 +219,20 @@ class VideoExporter(private val context: Context) {
                             config = config,
                             lines = lines,
                             positionMs = trackPosMs,
-                            photoBitmap = photoBitmap,
+                            photoBitmap = framePhoto,
                             albumArtBitmap = albumArtBitmap,
                             foregroundBitmap = resolvedForeground,
                             showCenterGuides = false,
                             beatPulse = pulse,
-                            clipProgress = progressFrac
+                            clipProgress = progressFrac,
+                            showEmptyHint = false
                         )
                     } finally {
                         inputSurface.unlockCanvasAndPost(canvas)
                     }
 
-                    // Para que el encoderSurface registre el timestamp correcto en API 26+,
-                    // MediaCodec surface toma el tiempo del sistema a menos que usemos EGL,
-                    // pero en `Surface.lockCanvas` los frames se escriben secuencialmente.
-                    // Ajustamos el drenado por frame:
                     drainVideoBuffered(false)
-                    onProgress((frameIdx + 1).toFloat() / totalFrames * 0.65f)
+                    onProgress(0.30f + (frameIdx + 1).toFloat() / totalFrames * 0.65f)
                 }
                 drainVideoBuffered(true)
             } finally {
@@ -220,21 +241,7 @@ class VideoExporter(private val context: Context) {
                 runCatching { inputSurface.release() }
             }
 
-            // 2) Transcodificar tramo de audio a AAC y multiplexar (65% .. 95%)
-            if (audioSession != null) {
-                transcodeAudioToMuxer(
-                    session = audioSession,
-                    clipStartMs = clipStartMs,
-                    clipDurationMs = clipDurationMs,
-                    muxer = muxer,
-                    audioTrackHolder = audioTrackHolder,
-                    isMuxerStarted = { muxerStarted },
-                    onFormatReady = { tryStartMuxerAndFlushPending() },
-                    onPendingSample = { bytes, info -> pendingAudioSamples.add(bytes to info) },
-                    onProgress = { p -> onProgress(0.65f + p * 0.30f) },
-                    checkActive = { ensureActive() }
-                )
-            } else {
+            if (!muxerStarted) {
                 tryStartMuxerAndFlushPending()
             }
 
@@ -243,6 +250,10 @@ class VideoExporter(private val context: Context) {
             }
             muxer.release()
             muxer = null
+
+            if (!muxerStarted || !outFile.exists() || outFile.length() <= 0L) {
+                throw IllegalStateException("No se pudo generar el archivo de video.")
+            }
 
             onProgress(0.97f)
             val galleryUri = saveVideoToGallery(outFile)
@@ -270,7 +281,8 @@ class VideoExporter(private val context: Context) {
         lines: List<LyricLine>,
         positionMs: Long,
         foregroundBitmap: Bitmap? = null,
-        beatEnvelope: BeatEnvelope? = null
+        beatEnvelope: BeatEnvelope? = null,
+        motionFrames: MotionPhotoFrames? = null
     ): ExportResult = withContext(Dispatchers.Default) {
         val (width, height) = when (config.exportQuality) {
             ExportQuality.HIGH -> config.aspectRatio.widthHigh to config.aspectRatio.heightHigh
@@ -304,6 +316,11 @@ class VideoExporter(private val context: Context) {
             val pulse = if (config.beatPulseEnabled) beatEnvelope?.pulseAt(positionMs) ?: 0f else 0f
             val clipDur = config.clipDurationMs.coerceAtLeast(1L)
             val clipProgress = ((positionMs - config.clipStartMs).toFloat() / clipDur.toFloat()).coerceIn(0f, 1f)
+            val framePhoto = if (config.motionPhotoEnabled && motionFrames != null) {
+                motionFrames.frameAt((positionMs - config.clipStartMs).coerceAtLeast(0L)) ?: photoBitmap
+            } else {
+                photoBitmap
+            }
             LyricFrameRenderer.drawFrame(
                 context = context,
                 canvas = canvas,
@@ -312,12 +329,13 @@ class VideoExporter(private val context: Context) {
                 config = config,
                 lines = lines,
                 positionMs = positionMs,
-                photoBitmap = photoBitmap,
+                photoBitmap = framePhoto,
                 albumArtBitmap = albumArtBitmap,
                 foregroundBitmap = resolvedForeground,
                 showCenterGuides = false,
                 beatPulse = pulse,
-                clipProgress = clipProgress
+                clipProgress = clipProgress,
+                showEmptyHint = false
             )
             FileOutputStream(outFile).use { fos ->
                 frameBitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)
@@ -445,7 +463,7 @@ class VideoExporter(private val context: Context) {
         onProgress: (Float) -> Unit,
         checkActive: () -> Unit
     ) {
-        val sampleRate = if (session.inputFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+        var sampleRate = if (session.inputFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
             session.inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
         } else {
             44100
@@ -456,6 +474,7 @@ class VideoExporter(private val context: Context) {
             2
         }
         val channels = rawChannels.coerceIn(1, 2)
+        var decodedChannels = rawChannels.coerceAtLeast(1)
 
         val encFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channels).apply {
             setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
@@ -473,8 +492,46 @@ class VideoExporter(private val context: Context) {
         val encInfo = MediaCodec.BufferInfo()
         var extractorDone = false
         var decoderDone = false
+        var encoderEosQueued = false
         var encoderDone = false
         var pcmPtsUs = 0L
+
+        fun drainAudioEncoder() {
+            while (true) {
+                val encOutIdx = encoder.dequeueOutputBuffer(encInfo, 2_000L)
+                when {
+                    encOutIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> break
+                    encOutIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        if (audioTrackHolder[0] < 0) {
+                            audioTrackHolder[0] = muxer.addTrack(encoder.outputFormat)
+                            onFormatReady()
+                        }
+                    }
+                    encOutIdx >= 0 -> {
+                        val encBuf = encoder.getOutputBuffer(encOutIdx)
+                        if (encBuf != null && (encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && encInfo.size > 0) {
+                            encBuf.position(encInfo.offset)
+                            encBuf.limit(encInfo.offset + encInfo.size)
+                            if (isMuxerStarted()) {
+                                muxer.writeSampleData(audioTrackHolder[0], encBuf, encInfo)
+                            } else {
+                                val copy = ByteArray(encInfo.size)
+                                encBuf.get(copy)
+                                val infoCopy = MediaCodec.BufferInfo().apply {
+                                    set(0, encInfo.size, encInfo.presentationTimeUs, encInfo.flags)
+                                }
+                                onPendingSample(copy, infoCopy)
+                            }
+                        }
+                        encoder.releaseOutputBuffer(encOutIdx, false)
+                        if ((encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            encoderDone = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
 
         try {
             while (!encoderDone) {
@@ -498,7 +555,15 @@ class VideoExporter(private val context: Context) {
 
                 if (!decoderDone) {
                     val outIdx = session.decoder.dequeueOutputBuffer(decInfo, 5_000L)
-                    if (outIdx >= 0) {
+                    if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        val fmt = session.decoder.outputFormat
+                        if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                            sampleRate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        }
+                        if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                            decodedChannels = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+                        }
+                    } else if (outIdx >= 0) {
                         val decBuf = session.decoder.getOutputBuffer(outIdx)
                         val isEos = (decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
 
@@ -519,68 +584,45 @@ class VideoExporter(private val context: Context) {
                             }
 
                             var offset = 0
+                            var chunkPtsUs = relPtsUs
                             while (offset < pcmBytes.size) {
-                                val encInIdx = encoder.dequeueInputBuffer(10_000L)
+                                checkActive()
+                                val encInIdx = encoder.dequeueInputBuffer(5_000L)
                                 if (encInIdx >= 0) {
                                     val encBuf = encoder.getInputBuffer(encInIdx)!!
                                     encBuf.clear()
                                     val chunk = minOf(encBuf.remaining(), pcmBytes.size - offset)
                                     encBuf.put(pcmBytes, offset, chunk)
-                                    val chunkDurationUs = (chunk.toLong() * 1_000_000L) / (sampleRate * channels * 2L)
-                                    encoder.queueInputBuffer(encInIdx, 0, chunk, relPtsUs, 0)
-                                    pcmPtsUs = relPtsUs + chunkDurationUs
+                                    val chunkDurationUs = (chunk.toLong() * 1_000_000L) /
+                                        (sampleRate.coerceAtLeast(1) * decodedChannels.coerceAtLeast(1) * 2L)
+                                    encoder.queueInputBuffer(encInIdx, 0, chunk, chunkPtsUs, 0)
+                                    chunkPtsUs += chunkDurationUs
+                                    pcmPtsUs = chunkPtsUs
                                     offset += chunk
+                                } else {
+                                    // Drenar encoder para evitar deadlock cuando los buffers de entrada están llenos
+                                    drainAudioEncoder()
                                 }
                             }
-                            onProgress((relPtsUs.toFloat() / (clipDurationMs * 1000f)).coerceIn(0f, 1f))
+                            onProgress((pcmPtsUs.toFloat() / (clipDurationMs * 1000f)).coerceIn(0f, 1f))
                         }
 
                         session.decoder.releaseOutputBuffer(outIdx, false)
                         if (isEos || decInfo.presentationTimeUs >= clipEndUs) {
                             decoderDone = true
-                            val encInIdx = encoder.dequeueInputBuffer(10_000L)
-                            if (encInIdx >= 0) {
-                                encoder.queueInputBuffer(encInIdx, 0, 0, pcmPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            }
                         }
                     }
                 }
 
-                // Drenar encoder AAC
-                while (true) {
-                    val encOutIdx = encoder.dequeueOutputBuffer(encInfo, 2_000L)
-                    when {
-                        encOutIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> break
-                        encOutIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            if (audioTrackHolder[0] < 0) {
-                                audioTrackHolder[0] = muxer.addTrack(encoder.outputFormat)
-                                onFormatReady()
-                            }
-                        }
-                        encOutIdx >= 0 -> {
-                            val encBuf = encoder.getOutputBuffer(encOutIdx)
-                            if (encBuf != null && (encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && encInfo.size > 0) {
-                                encBuf.position(encInfo.offset)
-                                encBuf.limit(encInfo.offset + encInfo.size)
-                                if (isMuxerStarted()) {
-                                    muxer.writeSampleData(audioTrackHolder[0], encBuf, encInfo)
-                                } else {
-                                    val copy = ByteArray(encInfo.size)
-                                    encBuf.get(copy)
-                                    val infoCopy = MediaCodec.BufferInfo().apply {
-                                        set(0, encInfo.size, encInfo.presentationTimeUs, encInfo.flags)
-                                    }
-                                    onPendingSample(copy, infoCopy)
-                                }
-                            }
-                            encoder.releaseOutputBuffer(encOutIdx, false)
-                            if ((encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                                encoderDone = true
-                                break
-                            }
-                        }
+                if (decoderDone && !encoderEosQueued) {
+                    val encInIdx = encoder.dequeueInputBuffer(5_000L)
+                    if (encInIdx >= 0) {
+                        encoder.queueInputBuffer(encInIdx, 0, 0, pcmPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        encoderEosQueued = true
                     }
                 }
+
+                drainAudioEncoder()
             }
         } finally {
             runCatching { encoder.stop() }
